@@ -29,6 +29,10 @@ public sealed class AnnouncementRow
     public DateTime CreatedAt { get; set; }
     public DateTime UpdatedAt { get; set; }
     public DateTime? SentAt { get; set; }
+    /// <summary>When the owner approved it ahead, before the post was live (docs/specs/announce.md § Approved ahead).</summary>
+    public DateTime? ApprovedAt { get; set; }
+    /// <summary>An agent revised the post after that approval, so it no longer holds.</summary>
+    public bool ApprovalVoid { get; set; }
 }
 
 /// <summary>What a post and its blog are when an announcement is built, read fresh each time. A class: Dapper can't pass a <c>text[]</c> to a constructor.</summary>
@@ -47,6 +51,12 @@ public sealed class PostFacts
     public string Theme { get; set; } = "";
     public bool Hidden { get; set; }
     public string[] Tags { get; set; } = [];
+    /// <summary>Who set the post's schedule, while it is scheduled.</summary>
+    public string? ScheduledBy { get; set; }
+    public DateTime? PublishAt { get; set; }
+    /// <summary>The revision these facts were read from: the words an announcement built from them carries.</summary>
+    public Guid RevisionId { get; set; }
+    public int RevisionNumber { get; set; }
 }
 
 /// <summary>An announcement's text as a network would send it, for the editor and the agent.</summary>
@@ -67,16 +77,42 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
 
     public static readonly string[] OpenStates = ["draft", "waiting", "scheduled", "failed", "unconfirmed"];
 
-    private const string SelectRow = """
-        SELECT a.id, a.blog_id, a.post_id, a.account_id, a.state, a.why_waiting, a.text, a.text_by,
+    /// <summary>
+    /// SQL: <c>{a}</c> is a row an approval alone made, whose approval was taken back (<c>approved_from</c> 'none'): it
+    /// reads and announces as no row at all (the app role has no DELETE on announcement).
+    /// </summary>
+    // Never NULL (approved_from is NULL on every ordinary row): NOT EmptyDraft must be true for them, not unknown.
+    private static string EmptyDraft(string a) =>
+        $"({a}.state = 'draft' AND {a}.approved_at IS NULL AND {a}.approved_from IS NOT DISTINCT FROM 'none')";
+
+    /// <summary>The approval columns cleared: the owner's own tap, a cancel, or an approval that wasn't what released it.</summary>
+    private const string ClearApproval = "approved_at = NULL, approved_by = NULL, approved_revision = NULL, approved_from = NULL";
+
+    private static readonly string SelectRow = $"""
+        SELECT a.id, a.blog_id, a.post_id, a.account_id, CASE WHEN {EmptyDraft("a")} THEN 'none' ELSE a.state END AS state, a.why_waiting, a.text, a.text_by,
                CASE WHEN a.text_by IS NULL THEN NULL ELSE actor_label(a.text_by) END AS text_by_label, a.due_at, a.attempts,
-               a.resend_unconfirmed, a.remote_url, a.error, a.notes, a.created_at, a.updated_at, a.sent_at
+               a.resend_unconfirmed, a.remote_url, a.error, a.notes, a.created_at, a.updated_at, a.sent_at,
+               a.approved_at, (a.approved_at IS NOT NULL AND {ApprovalVoided("a")}) AS approval_void
         FROM announcement a
+        """;
+
+    /// <summary>
+    /// SQL: an approval the owner gave ahead no longer holds, because someone other than the approver (an agent, a writer,
+    /// an editor, a restore) saved a revision of the post after the one the owner saw (<c>{a}.approved_revision</c>), up to
+    /// revision <paramref name="upTo"/> (the one about to be sent, or the current one when null): the owner approved words
+    /// that have changed under them. Words anyone else writes for the account clear the approval when they are saved
+    /// (<see cref="WriteAsync"/>). Judged by revision number, never by clock.
+    /// </summary>
+    private static string ApprovalVoided(string a, string? upTo = null) => $"""
+        EXISTS (SELECT 1 FROM post_revision r WHERE r.post_id = {a}.post_id AND r.number > {a}.approved_revision
+                {(upTo is null ? "" : $"AND r.number <= {upTo}")} AND r.actor IS DISTINCT FROM {a}.approved_by)
         """;
 
     // ------------------------------------------------------------------------------------------------ making them
 
     private sealed record Published(long Id, Guid BlogId, Guid PostId, string Actor, string? ScheduledBy, DateTime At);
+
+    private sealed record Target(Guid AccountId, Guid? AnnouncementId, string? TextBy, string Network, bool AskedAhead, bool ApprovedAhead);
 
     /// <summary>
     /// Who vouched for a publication: the owner when an account published it (directly or by approving the request) or
@@ -122,20 +158,36 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
                 // Accounts that announce new posts, were there when it went live, and announce this post's section (an
                 // account kept to sections takes only posts in one of them); a draft the owner or an agent wrote for any
                 // account (auto or not, in its sections or not) turns into an announcement too.
-                var targets = await tx.Query<(Guid AccountId, Guid? AnnouncementId, string? TextBy, string Network)>($"""
-                    SELECT s.id, a.id, a.text_by, s.network
+                var targets = await tx.Query<Target>($"""
+                    SELECT s.id AS account_id, a.id AS announcement_id, a.text_by, s.network,
+                           a.approved_at IS NOT NULL AS asked_ahead,
+                           (a.approved_at IS NOT NULL AND NOT {ApprovalVoided("a")}) AS approved_ahead
                     FROM social_account s
                     LEFT JOIN announcement a ON a.account_id = s.id AND a.post_id = @PostId
                     WHERE s.blog_id = @BlogId AND s.removed_at IS NULL AND s.enabled
-                      AND ((s.auto AND s.created_at <= @At AND a.id IS NULL AND {InScope("s", "@PostId")}) OR a.state = 'draft')
+                      AND ((s.auto AND s.created_at <= @At AND (a.id IS NULL OR {EmptyDraft("a")}) AND {InScope("s", "@PostId")})
+                           OR (a.state = 'draft' AND NOT {EmptyDraft("a")}))
                     """, e);
                 var count = 0;
-                foreach (var (accountId, existing, textBy, network) in targets)
+                foreach (var t in targets)
                 {
-                    var agentText = textBy is not null && !textBy.StartsWith("account:", StringComparison.Ordinal);
-                    // Patreon can't be posted to: its announcement always waits for the owner to copy it there.
+                    var (accountId, existing, network) = (t.AccountId, t.AnnouncementId, t.Network);
+                    var agentText = t.TextBy is not null && !t.TextBy.StartsWith("account:", StringComparison.Ordinal);
+                    // Patreon can't be posted to: its announcement always waits for the owner to copy it there. What would
+                    // wait for the owner's tap goes out after the wait when the owner approved it ahead and nothing an
+                    // agent did since voids that; a voided approval waits, saying so.
                     var (state, why) = network == "patreon" ? ("waiting", "manual")
                         : !vouched ? ("waiting", "agent_published") : agentText ? ("waiting", "agent_text") : ("scheduled", (string?)null);
+                    if (state == "waiting" && why != "manual" && t.AskedAhead)
+                        (state, why) = t.ApprovedAhead ? ("scheduled", null) : ("waiting", "changed_after_approval");
+                    // Approved ahead is the owner's own call for this account, as their Send is: it goes out whatever the
+                    // account's sections say when it is due.
+                    var byOwner = t.ApprovedAhead && network != "patreon";
+                    // The approval stays on the row only where it is what released the announcement: then the send judges
+                    // it again (an agent's edit in the wait voids it). Where the post went out on its own anyway (the
+                    // owner's schedule, no agent words), it is moot and cleared, so approving never makes a post stricter.
+                    var keepApproval = state == "scheduled" && t.ApprovedAhead && network != "patreon"
+                        && (!vouched || agentText);
                     var id = existing ?? Guid.CreateVersion7();
                     if (existing is null)
                         await tx.Exec("""
@@ -144,10 +196,16 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
                             """, new { id, e.BlogId, e.PostId, accountId, state, why, due = state == "scheduled" ? due : (DateTimeOffset?)null, now });
                     else
                         await tx.Exec("""
-                            UPDATE announcement SET state = @state, why_waiting = @why, due_at = @due, updated_at = @now WHERE id = @id
-                            """, new { id, state, why, due = state == "scheduled" ? due : (DateTimeOffset?)null, now });
+                            UPDATE announcement SET state = @state, why_waiting = @why, due_at = @due, by_owner = by_owner OR @byOwner, updated_at = @now,
+                                approved_from = NULL,
+                                approved_at = CASE WHEN @keepApproval THEN approved_at END,
+                                approved_by = CASE WHEN @keepApproval THEN approved_by END,
+                                approved_revision = CASE WHEN @keepApproval THEN approved_revision END
+                            WHERE id = @id
+                            """, new { id, state, why, due = state == "scheduled" ? due : (DateTimeOffset?)null, byOwner, keepApproval, now });
                     await tx.Event(new EventRow(e.BlogId, "announcement", id, state == "waiting" ? "announcement_waiting" : "announcement_scheduled",
-                        Actors.System, new { post = e.PostId, account = accountId, why, due = state == "scheduled" ? due : (DateTimeOffset?)null }), now);
+                        Actors.System, new { post = e.PostId, account = accountId, why, due = state == "scheduled" ? due : (DateTimeOffset?)null,
+                            approved_ahead = t.AskedAhead ? t.ApprovedAhead : (bool?)null }), now);
                     count++;
                 }
                 return count;
@@ -160,7 +218,8 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
     public Task<PostFacts?> PostAsync(Guid blogId, Guid postId, CancellationToken ct) => db.ReadAsync(tx => tx.One<PostFacts>("""
         SELECT p.id, p.blog_id, p.slug, p.status, r.title, r.excerpt, r.body_md, p.published_at, b.slug AS blog_slug, b.title AS blog_title,
                coalesce(b.settings->>'theme', '') AS theme, b.hidden_at IS NOT NULL AS hidden,
-               ARRAY(SELECT t.name FROM term t WHERE t.id = ANY (r.term_ids) AND t.kind = 'tag' ORDER BY lower(t.name)) AS tags
+               ARRAY(SELECT t.name FROM term t WHERE t.id = ANY (r.term_ids) AND t.kind = 'tag' ORDER BY lower(t.name)) AS tags,
+               p.scheduled_by, p.publish_at, r.id AS revision_id, r.number AS revision_number
         FROM post p JOIN post_revision r ON r.id = p.current_revision_id JOIN blog b ON b.id = p.blog_id
         WHERE p.blog_id = @blogId AND p.id = @postId
         """, new { blogId, postId }), ct);
@@ -259,14 +318,14 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
         """;
 
     private sealed record Sending(Guid Id, Guid BlogId, Guid PostId, Guid AccountId, string State, string? Text, int Attempts, bool ResendUnconfirmed,
-        bool AccountRemoved, bool AccountEnabled, string? TextBy, bool ByOwner, bool InScope);
+        bool AccountRemoved, bool AccountEnabled, string? TextBy, bool ByOwner, bool InScope, int? ApprovedRevision);
 
     private async Task SendOneAsync(Guid id, CancellationToken ct)
     {
         var a = await db.ReadAsync(tx => tx.One<Sending>($"""
             SELECT a.id, a.blog_id, a.post_id, a.account_id, a.state, a.text, a.attempts, a.resend_unconfirmed,
                    s.removed_at IS NOT NULL AS account_removed, s.enabled AS account_enabled, a.text_by, a.by_owner,
-                   {InScope("s", "a.post_id")} AS in_scope
+                   {InScope("s", "a.post_id")} AS in_scope, a.approved_revision
             FROM announcement a JOIN social_account s ON s.id = a.account_id WHERE a.id = @id
             """, new { id }), ct);
         if (a is null || a.State != "scheduled") return;
@@ -284,6 +343,26 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
         var post = await PostAsync(a.BlogId, a.PostId, ct);
         if (post is null || post.Status != "live") { await EndAsync(a, "skipped", "The post isn't live any more.", ct); return; }
         if (post.Hidden) { await EndAsync(a, "skipped", "The blog is hidden.", ct); return; }
+        // Released by an approval given ahead: it holds only for the words the owner saw. Judged against the very revision
+        // these words are built from, so an edit by anyone else in the wait (the agent fixing a typo after go-live) stops it.
+        if (a.ApprovedRevision is not null && await db.ReadAsync(tx => tx.One<bool>(
+                $"SELECT {ApprovalVoided("a", "@upTo")} FROM announcement a WHERE a.id = @id", new { id, upTo = post.RevisionNumber }), ct))
+        {
+            var now = clock.GetUtcNow();
+            await db.WriteAsync(async tx =>
+            {
+                var changed = await tx.Exec($"""
+                    UPDATE announcement SET state = 'waiting', why_waiting = 'changed_after_approval', due_at = NULL, lease_until = NULL,
+                        {ClearApproval}, updated_at = @now
+                    WHERE id = @id AND state = 'scheduled'
+                    """, new { id, now });
+                if (changed == 1)
+                    await tx.Event(new EventRow(a.BlogId, "announcement", id, "announcement_waiting", Actors.System,
+                        new { post = a.PostId, account = a.AccountId, why = "changed_after_approval" }), now);
+                return 0;
+            }, ct);
+            return;
+        }
         if (LinkOf(post) is null)
         {
             await EndAsync(a, "failed", "This server doesn't know its public address: set Blog__PublicUrl (or a hosting domain).", ct);
@@ -406,6 +485,38 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
 
     public sealed record PostedRow(Guid PostId, string Network, string? RemoteUrl);
 
+    /// <summary>The accounts that announce this post by their sections as they stand: kept to none, or to one it is in.</summary>
+    public Task<IReadOnlySet<Guid>> InScopeAccountsAsync(Guid blogId, Guid postId, CancellationToken ct) => db.ReadAsync(async tx =>
+        (IReadOnlySet<Guid>)(await tx.Query<Guid>($"""
+            SELECT s.id FROM social_account s WHERE s.blog_id = @blogId AND s.removed_at IS NULL AND {InScope("s", "@postId")}
+            """, new { blogId, postId })).ToHashSet(), ct);
+
+    /// <summary>A scheduled post whose announcements would wait for the owner when it goes live, unless approved ahead.</summary>
+    public sealed record AheadRow(Guid PostId, string Title, DateTime PublishAt, int Accounts);
+
+    /// <summary>
+    /// Scheduled posts (never live before) with announcements that would wait for the owner's tap when the post goes live:
+    /// an account that would announce it on its own when an agent set the schedule, or words an agent wrote, with no
+    /// approval given ahead that still holds. Patreon is left out: it waits for the owner whatever happens.
+    /// </summary>
+    public Task<IReadOnlyList<AheadRow>> AheadAsync(Guid blogId, CancellationToken ct) => db.ReadAsync(async tx =>
+        (IReadOnlyList<AheadRow>)[.. await tx.Query<AheadRow>($"""
+            SELECT p.id AS post_id, r.title, p.publish_at, count(*)::int AS accounts
+            FROM post p
+            JOIN post_revision r ON r.id = p.current_revision_id
+            JOIN social_account s ON s.blog_id = p.blog_id AND s.removed_at IS NULL AND s.enabled AND s.network <> 'patreon'
+            LEFT JOIN announcement a ON a.post_id = p.id AND a.account_id = s.id
+            WHERE p.blog_id = @blogId AND p.status = 'scheduled' AND p.published_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM event f WHERE f.target_type = 'post' AND f.target_id = p.id AND f.kind IN ('post_published', 'post_imported'))
+              AND (
+                    ((a.id IS NULL OR {EmptyDraft("a")}) AND s.auto AND p.scheduled_by NOT LIKE 'account:%' AND {InScope("s", "p.id")})
+                 OR (a.state = 'draft' AND NOT {EmptyDraft("a")} AND (p.scheduled_by NOT LIKE 'account:%' OR a.text_by NOT LIKE 'account:%')
+                     AND (a.approved_at IS NULL OR {ApprovalVoided("a")})))
+            GROUP BY p.id, r.title, p.publish_at
+            ORDER BY p.publish_at
+            LIMIT 50
+            """, new { blogId })], ct);
+
     public Task<IReadOnlyList<AnnouncementRow>> WaitingAsync(Guid blogId, CancellationToken ct) => db.ReadAsync(async tx =>
         (IReadOnlyList<AnnouncementRow>)[.. await tx.Query<AnnouncementRow>(
             $"{SelectRow} WHERE a.blog_id = @blogId AND a.state IN ('waiting', 'unconfirmed', 'failed') ORDER BY a.updated_at DESC LIMIT 50",
@@ -454,9 +565,14 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
                     ON CONFLICT (post_id, account_id) DO NOTHING
                     """, new { id, actor.BlogId, postId, accountId, text, by = text is null ? null : actor.Value, now });
             else
-                // An agent's words on a scheduled announcement stop it: the owner taps to send them.
+                // An agent's words on a scheduled announcement stop it: the owner taps to send them. On one the owner
+                // approved ahead, anyone else's words take the approval back: the owner approved other words. Once words
+                // are written the row carries them, so taking an approval back later leaves it a real draft.
                 await tx.Exec("""
-                    UPDATE announcement SET text = @text, text_by = @by, updated_at = @now,
+                    UPDATE announcement SET text = @text, text_by = @by, updated_at = @now, approved_from = NULL,
+                        approved_at = CASE WHEN @agent THEN NULL ELSE approved_at END,
+                        approved_by = CASE WHEN @agent THEN NULL ELSE approved_by END,
+                        approved_revision = CASE WHEN @agent THEN NULL ELSE approved_revision END,
                         state = CASE WHEN @agent AND state = 'scheduled' THEN 'waiting' ELSE state END,
                         why_waiting = CASE WHEN @agent AND state = 'scheduled' THEN 'agent_text' ELSE why_waiting END,
                         due_at = CASE WHEN @agent AND state = 'scheduled' THEN NULL ELSE due_at END
@@ -474,7 +590,8 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
     /// <summary>
     /// The owner's buttons (docs/specs/announce.md): <c>send</c> (now, from any state but posted or unconfirmed; a post
     /// that isn't announced yet gets its row), <c>resend</c> (an unconfirmed one, after looking), <c>done</c> (an
-    /// unconfirmed one that is there after all), <c>cancel</c>. Returns why not, or null.
+    /// unconfirmed one that is there after all), <c>cancel</c>; and before the post is first live, <c>approve</c> (it goes
+    /// out after the wait when the post goes live, whoever publishes it) and <c>unapprove</c>. Returns why not, or null.
     /// </summary>
     public async Task<string?> ActAsync(Actor owner, Guid postId, Guid accountId, string action, CancellationToken ct)
     {
@@ -487,12 +604,26 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
         return await db.WriteAsync<string?>(async tx =>
         {
             var found = await tx.One<RowState>(
-                "SELECT id, state FROM announcement WHERE post_id = @postId AND account_id = @accountId FOR UPDATE", new { postId, accountId });
+                "SELECT id, state, text, approved_at, approved_from FROM announcement WHERE post_id = @postId AND account_id = @accountId FOR UPDATE",
+                new { postId, accountId });
             var row = found is null ? ((Guid Id, string State)?)null : (found.Id, found.State);
             string kind;
             if (account.Network == "patreon" && action is "send" or "resend") return PatreonChannel.NotSent;
             switch (action)
             {
+                case "unapprove":
+                    if (found is not { State: "draft", ApprovedAt: not null }) return "There is no approval to take back.";
+                    // Back to what it was before the approval: a row the approval made reads and announces as no row again
+                    // (EmptyDraft), so an account kept to other sections or not announcing new posts stays out; a cancelled
+                    // one is cancelled again; a draft keeps its words.
+                    await tx.Exec($"""
+                        UPDATE announcement SET state = CASE WHEN approved_from = 'cancelled' THEN 'cancelled' ELSE 'draft' END,
+                            approved_from = CASE WHEN approved_from = 'none' THEN 'none' END,
+                            approved_at = NULL, approved_by = NULL, approved_revision = NULL, updated_at = @now
+                        WHERE id = @Id
+                        """, new { found.Id, now });
+                    kind = "announcement_approval_withdrawn";
+                    break;
                 case "send":
                     if (post.Status != "live") return "The post isn't live: publish it first.";
                     if (!account.Enabled) return "The account is turned off.";
@@ -507,9 +638,9 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
                             """, new { id = row.Value.Id, owner.BlogId, postId, accountId, now });
                     }
                     else
-                        await tx.Exec("""
+                        await tx.Exec($"""
                             UPDATE announcement SET state = 'scheduled', due_at = @now, attempts = 0, error = NULL, why_waiting = NULL,
-                                by_owner = true, lease_until = NULL, updated_at = @now
+                                by_owner = true, lease_until = NULL, updated_at = @now, {ClearApproval}
                             WHERE id = @Id
                             """, new { row.Value.Id, now });
                     kind = "announcement_sent_by_owner";
@@ -517,9 +648,9 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
                 case "resend":
                     if (row is not { State: "unconfirmed" }) return "Only an unconfirmed announcement is sent again.";
                     if (post.Status != "live") return "The post isn't live: publish it first.";
-                    await tx.Exec("""
+                    await tx.Exec($"""
                         UPDATE announcement SET state = 'scheduled', due_at = @now, resend_unconfirmed = true, attempts = 0, error = NULL,
-                            by_owner = true, lease_until = NULL, updated_at = @now
+                            by_owner = true, lease_until = NULL, updated_at = @now, {ClearApproval}
                         WHERE id = @Id
                         """, new { row.Value.Id, now });
                     kind = "announcement_resent";
@@ -554,18 +685,80 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
                     break;
                 case "cancel":
                     if (row is not { State: "draft" or "waiting" or "scheduled" or "failed" }) return "There is nothing waiting to cancel.";
-                    await tx.Exec("UPDATE announcement SET state = 'cancelled', lease_until = NULL, updated_at = @now WHERE id = @Id", new { row.Value.Id, now });
+                    await tx.Exec($"UPDATE announcement SET state = 'cancelled', lease_until = NULL, updated_at = @now, {ClearApproval} WHERE id = @Id",
+                        new { row.Value.Id, now });
                     kind = "announcement_cancelled";
                     break;
                 default:
-                    return "send, resend, done or cancel.";
+                    return "send, resend, done, cancel or unapprove.";
             }
             await tx.Event(new EventRow(owner.BlogId, "announcement", row!.Value.Id, kind, owner.Value, new { post = postId, account = accountId }), now);
             return null;
         }, ct);
     }
 
-    private sealed record RowState(Guid Id, string State);
+    private sealed record RowState(Guid Id, string State, string? Text, DateTime? ApprovedAt, string? ApprovedFrom);
+
+    private sealed record PostLock(string Status, DateTime? PublishedAt, Guid RevisionId, int RevisionNumber);
+
+    /// <summary>
+    /// The owner's "Announce when it's live" (docs/specs/announce.md § Approved ahead), before the post's first
+    /// publication: what will be posted on this account is approved as the owner saw it, the post at revision
+    /// <paramref name="seenRevision"/> and this account's words <paramref name="seenText"/> (null: the default). Judged in
+    /// one transaction holding the post: refused when either moved since the page showed them, so a tap never approves
+    /// words the owner didn't see. Again on an approved one approves the post as it is now. Returns why not, or null.
+    /// </summary>
+    public async Task<string?> ApproveAsync(Actor owner, Guid postId, Guid accountId, Guid seenRevision, string? seenText, CancellationToken ct)
+    {
+        if (!owner.IsOwner) return "Only the owner approves announcements.";
+        var account = await accounts.GetAsync(owner.BlogId, accountId, ct);
+        if (account is null) return "No such account.";
+        if (account.Network == "patreon") return "Patreon waits for you either way: once the post is live, copy the words there and tap It's there.";
+        var now = clock.GetUtcNow();
+        return await db.WriteAsync<string?>(async tx =>
+        {
+            var post = await tx.One<PostLock>("""
+                SELECT p.status, p.published_at, r.id AS revision_id, r.number AS revision_number
+                FROM post p JOIN post_revision r ON r.id = p.current_revision_id
+                WHERE p.blog_id = @BlogId AND p.id = @postId
+                FOR UPDATE OF p
+                """, new { owner.BlogId, postId });
+            if (post is null) return "No such post.";
+            if (post.Status == "live") return "The post is live: Announce sends it now.";
+            if (post.Status == "trash") return "The post is in the trash.";
+            // Only a post's first publication is announced (CreatePassAsync): an approval on a post that was live before
+            // would never be used.
+            if (post.PublishedAt is not null || await tx.One<bool>("""
+                    SELECT EXISTS (SELECT 1 FROM event WHERE target_type = 'post' AND target_id = @postId AND kind IN ('post_published', 'post_imported'))
+                    """, new { postId }))
+                return "This post was live before, and a post is announced only the first time it goes live: once it's live again, Announce sends it.";
+            if (!account.Enabled) return "The account is turned off.";
+            if (post.RevisionId != seenRevision) return "The post changed since you opened it: read it again, then approve.";
+            var found = await tx.One<RowState>(
+                "SELECT id, state, text, approved_at, approved_from FROM announcement WHERE post_id = @postId AND account_id = @accountId FOR UPDATE",
+                new { postId, accountId });
+            if (found?.Text != seenText) return "The words for this account changed since you opened the post: read them again, then approve.";
+            if (found is { State: not ("draft" or "cancelled") }) return $"That announcement is {found.State}.";
+            // What it was before the approval, restored if the approval is taken back (unapprove).
+            var from = found is null ? "none" : found.State == "cancelled" ? "cancelled" : found.ApprovedFrom ?? "draft";
+            var id = found?.Id ?? Guid.CreateVersion7();
+            var wrote = found is null
+                ? await tx.Exec("""
+                    INSERT INTO announcement (id, blog_id, post_id, account_id, state, approved_at, approved_by, approved_revision, approved_from, created_at, updated_at)
+                    VALUES (@id, @BlogId, @postId, @accountId, 'draft', @now, @by, @revision, 'none', @now, @now)
+                    ON CONFLICT (post_id, account_id) DO NOTHING
+                    """, new { id, owner.BlogId, postId, accountId, now, by = owner.Value, revision = post.RevisionNumber })
+                : await tx.Exec("""
+                    UPDATE announcement SET state = 'draft', approved_at = @now, approved_by = @by, approved_revision = @revision,
+                        approved_from = @from, updated_at = @now
+                    WHERE id = @id
+                    """, new { id, now, by = owner.Value, revision = post.RevisionNumber, from });
+            if (wrote != 1) return "The words for this account changed since you opened the post: read them again, then approve.";
+            await tx.Event(new EventRow(owner.BlogId, "announcement", id, "announcement_approved", owner.Value,
+                new { post = postId, account = accountId, revision = post.RevisionNumber }), now);
+            return null;
+        }, ct);
+    }
 
     /// <summary>The blog's wait before an announcement goes, in minutes.</summary>
     public Task<int> DelayAsync(Guid blogId, CancellationToken ct) => db.ReadAsync(async tx =>

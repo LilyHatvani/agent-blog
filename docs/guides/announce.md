@@ -39,6 +39,12 @@ The screen reminds you on the X card.
 - **An agent published it on its own** (an agent at Publish or Full, or a schedule an agent set): it **waits for you**.
   It shows in your Inbox under **Announcements**, and your phone tells you if that notification is on for it
   ("An announcement waits for your tap (an agent published the post or wrote the text, or it goes to Patreon, which you post yourself)", under Notifications). Open the post, read what will be posted, and tap **Announce**.
+- **Approve it before it's live.** You don't have to be there when an agent's schedule fires. While the post is
+  scheduled (or still a draft), open it and tap **Announce when it's live** on each account: it then goes out after the
+  wait like a post you published yourself. Your Inbox lists scheduled posts that still have announcements to approve.
+  If anyone else changes the post or writes new words for that account after you approved, even in the minutes after
+  it goes live, it waits for you again and says why. If the post changed while you had the page open, the tap is
+  refused and the page shows the new version. **Take back approval** undoes it.
 - **Threads** and a **Facebook Page** go out on their own like Bluesky, from your own Meta app (see *Threads and
   Facebook* below). Facebook can only post to a Page, never to your own profile.
 - **Patreon** can't be posted to by any app, so it's a copy-and-paste account: add it (your Patreon page is
@@ -46,7 +52,8 @@ The screen reminds you on the X card.
   Tap **Copy this**, post it on Patreon, then tap **It's there**. The Posts list then shows Patreon on that post.
 - **An account can be kept to sections.** Under each account on the Announce screen, tick the sections whose new
   posts it announces (say Discord only for your Echo of Dreams section). None ticked is every post. A post in no
-  section goes only to accounts kept to none. Your own **Announce** tap on a post sends it to that account anyway.
+  section goes only to accounts kept to none. On a post's page, an account kept to other sections is tucked under
+  one button at the end. Your own **Announce** tap (or approving it ahead) sends the post to that account anyway.
   If you unmark every section an account was kept to, it announces nothing on its own until you tick another (the
   screen says so).
 - Each post is announced once. Taking it down and putting it back doesn't announce it again.

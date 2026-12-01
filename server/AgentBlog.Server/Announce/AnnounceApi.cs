@@ -38,6 +38,9 @@ public static class AnnounceApi
 
     public sealed record TestBody([property: JsonPropertyName("to")] string? To);
 
+    /// <summary>What the owner's page showed when they approved: the post's revision and this account's words (null: the default).</summary>
+    public sealed record ApproveBody([property: JsonPropertyName("revision")] Guid? Revision, [property: JsonPropertyName("text")] string? Text);
+
     public static void MapAnnounceApi(this WebApplication app)
     {
         var api = app.MapOwnerApi();
@@ -49,6 +52,7 @@ public static class AnnounceApi
             var list = await accounts.ListAsync(blogId, ct);
             var waiting = await announcer.WaitingAsync(blogId, ct);
             var titles = await TitlesAsync(db, waiting.Select(w => w.PostId).Distinct().ToArray(), ct);
+            var ahead = await announcer.AheadAsync(blogId, ct);
             return Results.Json(new
             {
                 available = accounts.On,
@@ -63,6 +67,8 @@ public static class AnnounceApi
                     account_label = list.FirstOrDefault(a => a.Id == w.AccountId)?.Label, state = w.State, why_waiting = w.WhyWaiting,
                     error = w.Error, updated_at = w.UpdatedAt,
                 }),
+                // Scheduled posts whose announcements would wait for the owner when they go live, unless approved now.
+                ahead = ahead.Select(x => new { post = x.PostId, post_title = x.Title, publish_at = x.PublishAt, accounts = x.Accounts }),
             });
         });
 
@@ -150,6 +156,7 @@ public static class AnnounceApi
             var post = await announcer.PostAsync(blogId, postId, ct);
             if (post is null) return NotFound();
             var rows = await announcer.ForPostAsync(blogId, postId, ct);
+            var inScope = await announcer.InScopeAccountsAsync(blogId, postId, ct);
             var list = new List<object>();
             foreach (var account in await accounts.ListAsync(blogId, ct))
             {
@@ -166,9 +173,22 @@ public static class AnnounceApi
                     // The email's progress, subscriber by subscriber.
                     emails = account.Network == "email" && row is not null ? await queue.ProgressAsync(row.Id, ct) : null,
                     credentials_open = channel is not null,
+                    // The account announces this post by its sections (kept to none, or to one the post is in).
+                    in_scope = inScope.Contains(account.Id),
+                    approved_at = row?.ApprovedAt, approval_void = row?.ApprovalVoid ?? false,
                 });
             }
-            return Results.Json(new { post = postId, status = post.Status, link = announcer.LinkOf(post), announcements = list });
+            return Results.Json(new
+            {
+                post = postId, status = post.Status, link = announcer.LinkOf(post), announcements = list,
+                // The revision these announcements were read at: approving sends it back, and is refused if it moved.
+                revision = post.RevisionId,
+                // Who set the schedule (owner or agent) while it is scheduled; was_live: it went live before, so it isn't
+                // announced again on its own and can't be approved ahead.
+                scheduled_by = post.Status != "scheduled" || post.ScheduledBy is null ? null
+                    : post.ScheduledBy.StartsWith("account:", StringComparison.Ordinal) ? "owner" : "agent",
+                publish_at = post.PublishAt, was_live = post.PublishedAt is not null,
+            });
         });
 
         // The count as the owner types, without saving: the network's own rules, no network call.
@@ -195,11 +215,23 @@ public static class AnnounceApi
                 : Results.Json(new { id = row.Id, state = row.State, text = row.Text, composed = ComposedJson(composed!) });
         });
 
-        api.MapPost("/posts/{postId:guid}/announcements/{accountId:guid}/{action:regex(^(send|resend|done|cancel)$)}",
+        api.MapPost("/posts/{postId:guid}/announcements/{accountId:guid}/{action:regex(^(send|resend|done|cancel|unapprove)$)}",
             async (HttpContext ctx, Guid postId, Guid accountId, string action, Announcer announcer, Db db) =>
         {
             if (await BlogOfAsync(db, ctx, postId) is not { } blogId) return NotFound();
             return await announcer.ActAsync(Owner(ctx, blogId), postId, accountId, action, ctx.RequestAborted) is { } error
+                ? SignIn.Problem(409, "not_now", error)
+                : Results.Json(new { ok = true });
+        });
+
+        // "Announce when it's live" (docs/specs/announce.md § Approved ahead): approves what the page showed, refused when
+        // the post or the words moved since.
+        api.MapPost("/posts/{postId:guid}/announcements/{accountId:guid}/approve",
+            async (HttpContext ctx, Guid postId, Guid accountId, ApproveBody body, Announcer announcer, Db db) =>
+        {
+            if (await BlogOfAsync(db, ctx, postId) is not { } blogId) return NotFound();
+            if (body.Revision is not { } revision) return SignIn.Problem(400, "invalid_argument", "revision is the post's revision the page showed.");
+            return await announcer.ApproveAsync(Owner(ctx, blogId), postId, accountId, revision, body.Text, ctx.RequestAborted) is { } error
                 ? SignIn.Problem(409, "not_now", error)
                 : Results.Json(new { ok = true });
         });

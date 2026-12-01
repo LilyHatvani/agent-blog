@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { api, statusName, when, type Announced, type PostSummary, type Role, type SectionRef, type Status } from '../api';
+import { api, statusName, toDate, when, type Announced, type PostSummary, type Role, type SectionRef, type Status } from '../api';
 import { Icon } from '../components/Icon';
 import { NetworkIcon } from '../components/NetworkIcon';
 import { Empty, Notice, StatusPill } from '../components/ui';
@@ -99,7 +99,7 @@ export function Posts({ blog, role }: { blog: string; role: Role }) {
             </div>
             {p.excerpt && <span class="excerpt">{p.excerpt}</span>}
             <span class="quiet">
-              {p.status === 'scheduled' && p.publish_at ? `Goes live ${new Date(p.publish_at + 'Z').toLocaleString()}` : `Changed ${when(p.updated_at)}`}
+              {p.status === 'scheduled' && p.publish_at ? `Goes live ${toDate(p.publish_at).toLocaleString()}` : `Changed ${when(p.updated_at)}`}
               {' · '}revision {p.revision_number}
             </span>
           </a>

@@ -36,7 +36,44 @@ For each account that announces new posts, one **announcement** row is made (one
   so a typo found in the first minutes can be fixed, or the announcement cancelled.
 - **An agent published it on its own** (at Publish or Full, or a schedule an agent set): the announcement **waits** for
   the owner. The owner is told (`announcement_waiting`) and taps **Announce** on the post. Nothing goes out under the
-  owner's accounts that the owner hasn't seen.
+  owner's accounts that the owner hasn't seen. The owner can see it earlier: see [Approved ahead](#approved-ahead).
+
+### Approved ahead
+
+The owner can approve an announcement **before its post is first live**, so a post an agent scheduled (or one carrying
+words an agent wrote) doesn't call them back when it fires (owner, 2026-12-01: *"It's a bit weird that announcement waits
+on scheduled articles on me"*). On the post's page, while it is a draft, in review or scheduled and was never live,
+each account offers **Announce when it's live** (`POST /api/posts/{id}/announcements/{account}/approve` with
+`{revision, text}`: the post's revision and the account's words the page showed). It is judged in one transaction
+holding the post, and refused (409) when either moved since the page loaded, so a tap never approves words the owner
+didn't see. It writes the announcement as a `draft` with `approved_at`, `approved_by` (the owner) and
+`approved_revision` (that revision's number), made if there was none. When the post goes live, an announcement that
+would wait for the owner (`agent_published`, `agent_text`) is **scheduled** after the blog's wait instead, with
+`by_owner` set, so the account's sections don't hold it back: approving is the owner's own call for that account, as
+**Send** is. Where the post would have gone out on its own anyway (the owner's own schedule, no agent words), the
+approval is moot and cleared, so approving never makes a post stricter than not approving.
+
+- **An approval holds for the words the owner saw.** A revision of the post by anyone but the approver after the one
+  they saw (an agent, a writer, an editor, a restore) voids it, judged by revision number, never by clock. The post's
+  page says so (`approval_void`) with **Approve again**. It is judged when the post goes live (still void: the
+  announcement waits with `why_waiting` `changed_after_approval`) and again when the announcement is sent, against the
+  very revision its words are built from, so an agent's edit in the wait after go-live stops it the same way. Words
+  anyone else writes for the account (`write_announcement`) take the approval back when they are saved.
+- The owner's own **Send**, **Announce now**, **Send again** and **Don't announce** clear the approval: a tap is a fresh
+  look.
+- **Take back approval** (`…/unapprove`) restores the row to what it was before (`approved_from`): a row the approval
+  made reads and announces as no row (the app role has no DELETE on announcement), so an account kept to other
+  sections stays out; a cancelled one is cancelled again; a draft keeps its words.
+- Caveat, by design for now: an agent can unpublish a scheduled post and schedule it again for another time without a
+  new revision, and the approval carries over (the words are the ones the owner approved; the time is not).
+- Refused: a live post (Announce sends it now), a post that was live before (only the first publication is
+  announced), a post in the trash, a turned-off account, Patreon (it waits for the owner whatever happens).
+- The Inbox lists scheduled posts with announcements that would still wait for the owner (`ahead` on
+  `GET /api/blogs/{id}/announce`), with how many.
+- An agent can't approve: it is the owner's tap, given early.
+- On the post's page, an account kept to sections the post isn't in (`in_scope` false) with nothing made for it is
+  tucked under one button at the end (owner, 2026-12-01: *"these should be hidden from sections that have it not
+  enabled"*); opening it still offers Send and approval.
 
 ### Sections
 
@@ -127,6 +164,10 @@ A failed announcement can be sent again by the owner. Every change writes an eve
       both with its link's preview, after the wait; a month later Threads still posts (its token renewed itself).
 - [ ] As an owner, I add Patreon, and each new post waits on its page with the words to copy; after I post them on
       Patreon and tap It's there, the Posts list shows Patreon on it.
+- [ ] As an owner, when my agent schedules a post, I see it in the Inbox, open it, tap Announce when it's live on each
+      account, and when the schedule fires the announcements go out after the wait without my coming back.
+- [ ] As an owner, a post in my Personal section doesn't show my Discord kept to Echo of Dreams among its accounts,
+      until I open the "kept to other sections" button.
 
 Behaviour, invariants and edges are checked by `AnnounceTests` (15), each rule turned off once to see a test fail; the
 use cases wait for the live pass.
@@ -140,6 +181,18 @@ use cases wait for the live pass.
 - [x] A lost answer from a network that can't be asked is unconfirmed, and neither retried nor sent again without the owner.
 - [x] A rate limit waits the network's time; refused credentials fail and say so on the account.
 - [x] The default text drops tags, then the excerpt, to fit; the owner's text that doesn't fit is refused when saved.
+- [ ] An announcement approved before an agent's schedule fires goes out after the wait without a tap; one not approved waits.
+- [ ] An agent's revision of the post after the approval voids it (`approval_void`, then `changed_after_approval`);
+      approving again holds; an agent's words for the account take the approval back.
+- [ ] An agent's edit in the wait after go-live stops an announcement its approval released; on a post the owner
+      scheduled, the approval is moot and an edit in the wait still goes out, as without one.
+- [ ] A writer's edit after the approval voids it; a writer's session can't approve.
+- [ ] An approval from a page whose revision or words are out of date is refused, and nothing is approved.
+- [ ] Taking back an approval restores the row: one the approval made reads as none (an account kept to other sections
+      stays out), a cancelled one stays cancelled; the owner's words set back to the default still announce.
+- [ ] An approved account kept to other sections still goes out (the owner's own call).
+- [ ] Approving is refused on a live post, a post that was live before, and Patreon.
+- [ ] The Inbox's `ahead` names scheduled posts with announcements that would still wait, and drops them once approved or live.
 - [ ] An account kept to a section announces only new posts in it; one kept to none announces every post; a foreign id is refused.
 - [ ] A section set after an announcement was scheduled skips it when due; the owner's Send still goes out.
 - [ ] An account kept to sections that are all unmarked announces nothing on its own and says so (`scope_lost`).

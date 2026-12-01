@@ -435,6 +435,325 @@ public sealed class AnnounceTests
         Assert.Equal("waiting", (await a.AnnouncementAsync(post, slack))["state"]!.GetValue<string>());
     }
 
+    /// <summary>A post an agent drafted and scheduled on its own, five minutes out; its id, its time and the revision it was read at.</summary>
+    private static async Task<(string Post, DateTimeOffset At, string Revision)> AgentSchedulesAsync(Announcing a, string title)
+    {
+        await a.W.SetLevelAsync("publish");
+        var draft = await a.W.DraftAsync(title, "Body.");
+        var post = draft["id"]!.GetValue<string>();
+        var at = DateTimeOffset.UtcNow.AddMinutes(5);
+        Assert.Equal("done", (await a.W.OkAsync("schedule_post", new { post, at = at.ToString("O") }))["status"]!.GetValue<string>());
+        return (post, at, draft["revision"]!.GetValue<string>());
+    }
+
+    /// <summary>The scheduler at one minute past <paramref name="at"/>: the post goes live, stamped then (so the wait runs from there).</summary>
+    private static Task FireAsync(Announcing a, DateTimeOffset at) =>
+        a.W.Host.App.Factory.Services.GetRequiredService<Scheduler>().RunOnceAsync(at.AddMinutes(1), default);
+
+    private static async Task<JsonArray> AheadAsync(Announcing a) =>
+        (await a.W.Owner.GetJsonAsync($"/api/blogs/{a.Blog}/announce")).Json!["ahead"]!.AsArray();
+
+    /// <summary>"Announce when it's live", as the post's page sends it: the revision and the words the page just showed.</summary>
+    private static async Task<JsonResult> ApproveAsync(Announcing a, string post, string account)
+    {
+        var page = (await a.W.Owner.GetJsonAsync($"/api/posts/{post}/announcements")).Json!;
+        var row = page["announcements"]!.AsArray().Single(x => x!["account"]!["id"]!.GetValue<string>() == account)!;
+        return await a.W.Owner.PostJsonAsync($"/api/posts/{post}/announcements/{account}/approve",
+            new { revision = page["revision"]!.GetValue<string>(), text = row["text"]?.GetValue<string>() }, csrf: true);
+    }
+
+    [Fact]
+    public async Task An_announcement_approved_before_an_agents_schedule_fires_goes_out_after_the_wait_without_a_tap()
+    {
+        await using var a = await Announcing.StartAsync();
+        var slack = await a.AddOkAsync(new { network = "slack", url = SlackUrl });
+        var discord = await a.AddOkAsync(new { network = "discord", url = DiscordUrl });
+        var (post, at, _) = await AgentSchedulesAsync(a, "Approved ahead");
+
+        // The Inbox names the post while its announcements would wait for the owner.
+        var listed = Assert.Single(await AheadAsync(a))!;
+        Assert.Equal(post, listed["post"]!.GetValue<string>());
+        Assert.Equal(2, listed["accounts"]!.GetValue<int>());
+        Assert.Equal("agent", (await a.W.Owner.GetJsonAsync($"/api/posts/{post}/announcements")).Json!["scheduled_by"]!.GetValue<string>());
+
+        Assert.Equal(HttpStatusCode.OK, (await ApproveAsync(a, post, slack)).Status);
+        var approved = await a.AnnouncementAsync(post, slack);
+        Assert.Equal("draft", approved["state"]!.GetValue<string>());
+        Assert.NotNull(approved["approved_at"]);
+        Assert.Equal(1, Assert.Single(await AheadAsync(a))!["accounts"]!.GetValue<int>()); // Discord still would wait
+
+        await FireAsync(a, at);
+        Assert.Equal(0, await a.PassAsync()); // the blog's wait comes first, as for a post the owner published
+        Assert.Equal("scheduled", (await a.AnnouncementAsync(post, slack))["state"]!.GetValue<string>());
+        var unapproved = await a.AnnouncementAsync(post, discord);
+        Assert.Equal("waiting", unapproved["state"]!.GetValue<string>());
+        Assert.Equal("agent_published", unapproved["why_waiting"]!.GetValue<string>());
+
+        Assert.Equal(1, await a.PassAsync(minutes: 30));
+        Assert.Single(a.Networks.At("https://hooks.slack.com/"));
+        Assert.Empty(a.Networks.At("https://discord.com/"));
+        Assert.Empty(await AheadAsync(a)); // live now: nothing left to approve ahead
+        Assert.Contains(await a.W.EventsAsync(), e => e.Kind == "announcement_approved" && e.Actor.StartsWith("account:", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task An_approval_holds_when_the_agent_publishes_straight_away_instead_of_on_a_schedule()
+    {
+        await using var a = await Announcing.StartAsync();
+        var slack = await a.AddOkAsync(new { network = "slack", url = SlackUrl });
+        await a.W.SetLevelAsync("publish");
+        var post = (await a.W.DraftAsync("Straight out", "Body."))["id"]!.GetValue<string>();
+        Assert.Equal(HttpStatusCode.OK, (await ApproveAsync(a, post, slack)).Status);
+        Assert.Equal("done", (await a.W.OkAsync("publish_post", new { post }))["status"]!.GetValue<string>());
+        Assert.Equal(1, await a.PassAsync(minutes: 11));
+        Assert.Equal("posted", (await a.AnnouncementAsync(post, slack))["state"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task An_agents_revision_before_go_live_voids_the_approval_and_its_words_take_it_back()
+    {
+        await using var a = await Announcing.StartAsync();
+        var slack = await a.AddOkAsync(new { network = "slack", url = SlackUrl });
+        var discord = await a.AddOkAsync(new { network = "discord", url = DiscordUrl });
+        var (post, at, revision) = await AgentSchedulesAsync(a, "Changed later");
+        Assert.Equal(HttpStatusCode.OK, (await ApproveAsync(a, post, slack)).Status);
+        Assert.Equal(HttpStatusCode.OK, (await ApproveAsync(a, post, discord)).Status);
+
+        // The agent's words for Discord take that approval back: the owner approved other words.
+        await a.W.OkAsync("write_announcement", new { post, text = "Agent words.", account = discord });
+        Assert.Null((await a.AnnouncementAsync(post, discord))["approved_at"]);
+
+        // The agent revises the post: Slack's approval is void, said on the page and in the Inbox.
+        Assert.Equal("done", (await a.W.OkAsync("edit_post", new { post, base_revision = revision, title = "Changed under you" }))["status"]!.GetValue<string>());
+        Assert.True((await a.AnnouncementAsync(post, slack))["approval_void"]!.GetValue<bool>());
+        Assert.Equal(2, Assert.Single(await AheadAsync(a))!["accounts"]!.GetValue<int>());
+
+        await FireAsync(a, at);
+        Assert.Equal(0, await a.PassAsync(minutes: 60));
+        var voided = await a.AnnouncementAsync(post, slack);
+        Assert.Equal("waiting", voided["state"]!.GetValue<string>());
+        Assert.Equal("changed_after_approval", voided["why_waiting"]!.GetValue<string>());
+        // Discord's approval was taken back by the agent's words, so it waits for the plain reason, as an unapproved one
+        // does: on a post an agent scheduled, "an agent published it" comes before "an agent wrote the words".
+        var retracted = await a.AnnouncementAsync(post, discord);
+        Assert.Equal("waiting", retracted["state"]!.GetValue<string>());
+        Assert.Equal("agent_published", retracted["why_waiting"]!.GetValue<string>());
+        Assert.Empty(a.Networks.At("https://hooks.slack.com/"));
+        Assert.Empty(a.Networks.At("https://discord.com/"));
+    }
+
+    [Fact]
+    public async Task An_agents_edit_in_the_wait_after_go_live_stops_an_announcement_its_approval_released()
+    {
+        await using var a = await Announcing.StartAsync();
+        var slack = await a.AddOkAsync(new { network = "slack", url = SlackUrl });
+        var (post, at, revision) = await AgentSchedulesAsync(a, "Fixed after");
+        Assert.Equal(HttpStatusCode.OK, (await ApproveAsync(a, post, slack)).Status);
+        await FireAsync(a, at);
+        await a.PassAsync();
+        Assert.Equal("scheduled", (await a.AnnouncementAsync(post, slack))["state"]!.GetValue<string>());
+
+        // Live, inside the wait: the agent changes the title. The approval was for the old words, so it doesn't go out.
+        Assert.Equal("done", (await a.W.OkAsync("edit_post", new { post, base_revision = revision, title = "Not what you saw" }))["status"]!.GetValue<string>());
+        Assert.Equal(1, await a.PassAsync(minutes: 30)); // taken when due, and judged: it does not go out
+        var row = await a.AnnouncementAsync(post, slack);
+        Assert.Equal("waiting", row["state"]!.GetValue<string>());
+        Assert.Equal("changed_after_approval", row["why_waiting"]!.GetValue<string>());
+        Assert.Empty(a.Networks.At("https://hooks.slack.com/"));
+
+        // The owner's own tap sends it as it is now.
+        Assert.Equal(HttpStatusCode.OK, (await a.ActAsync(post, slack, "send")).Status);
+        await a.PassAsync();
+        Assert.Equal("posted", (await a.AnnouncementAsync(post, slack))["state"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task On_a_post_the_owner_scheduled_an_approval_changes_nothing_and_an_agents_edit_in_the_wait_still_goes_out()
+    {
+        await using var a = await Announcing.StartAsync();
+        var slack = await a.AddOkAsync(new { network = "slack", url = SlackUrl });
+        await a.W.SetLevelAsync("publish");
+        var draft = await a.W.DraftAsync("Owner's schedule", "Body.");
+        var post = draft["id"]!.GetValue<string>();
+        var at = DateTimeOffset.UtcNow.AddMinutes(5);
+        Assert.Equal(HttpStatusCode.OK, (await a.W.Owner.PostJsonAsync($"/api/posts/{post}/schedule", new { at }, csrf: true)).Status);
+        Assert.Equal(HttpStatusCode.OK, (await ApproveAsync(a, post, slack)).Status);
+        await FireAsync(a, at);
+        await a.PassAsync();
+        // The owner vouched for it by scheduling it: the approval is moot and cleared, so approving never makes it stricter.
+        var row = await a.AnnouncementAsync(post, slack);
+        Assert.Equal("scheduled", row["state"]!.GetValue<string>());
+        Assert.Null(row["approved_at"]);
+        await a.W.OkAsync("edit_post", new { post, base_revision = draft["revision"]!.GetValue<string>(), excerpt = "A fix in the wait." });
+        Assert.Equal(1, await a.PassAsync(minutes: 30));
+        Assert.Single(a.Networks.At("https://hooks.slack.com/"));
+    }
+
+    [Fact]
+    public async Task A_writers_edit_after_the_approval_voids_it_and_a_writer_cannot_approve()
+    {
+        await using var a = await Announcing.StartAsync();
+        var slack = await a.AddOkAsync(new { network = "slack", url = SlackUrl });
+        var invite = await a.W.Owner.PostJsonAsync($"/api/blogs/{a.Blog}/invitations", new { role = "writer" }, csrf: true);
+        var link = invite.Json!["link"]!.GetValue<string>();
+        var writer = a.W.Host.Browser();
+        var begin = await writer.PostJsonAsync("/api/auth/invite", new { token = link[(link.LastIndexOf('/') + 1)..], provider = "discord" });
+        Assert.Equal("/admin?joined=1", (await writer.CompleteAtProviderAsync(new Uri(begin.Json!["url"]!.GetValue<string>()),
+            new StubAccount("400000000000000009", "Wren", null))).Location);
+        var made = (await writer.PostJsonAsync($"/api/blogs/{a.Blog}/posts", new { title = "Wren's post", body_md = "Words." }, csrf: true)).Json!["post"]!;
+        var post = made["id"]!.GetValue<string>();
+
+        Assert.Equal(HttpStatusCode.OK, (await ApproveAsync(a, post, slack)).Status);
+        // Only the owner approves: the writer's session doesn't reach the route at all.
+        var page = (await a.W.Owner.GetJsonAsync($"/api/posts/{post}/announcements")).Json!;
+        var theirs = await writer.PostJsonAsync($"/api/posts/{post}/announcements/{slack}/approve",
+            new { revision = page["revision"]!.GetValue<string>(), text = (string?)null }, csrf: true);
+        Assert.Equal(HttpStatusCode.NotFound, theirs.Status);
+
+        // The writer rewrites the title after the owner approved: a person, but not the approver.
+        Assert.Equal(HttpStatusCode.OK, (await writer.SendAsync(HttpMethod.Patch, $"/api/posts/{post}", csrf: true,
+            body: new { base_revision = made["revision"]!.GetValue<string>(), title = "Wren changed it" })).Status);
+        Assert.True((await a.AnnouncementAsync(post, slack))["approval_void"]!.GetValue<bool>());
+
+        // The owner's agent publishes it on its own: the approval doesn't hold, so it waits.
+        await a.W.SetLevelAsync("publish");
+        Assert.Equal("done", (await a.W.OkAsync("publish_post", new { post }))["status"]!.GetValue<string>());
+        await a.PassAsync(minutes: 30);
+        var row = await a.AnnouncementAsync(post, slack);
+        Assert.Equal("waiting", row["state"]!.GetValue<string>());
+        Assert.Equal("changed_after_approval", row["why_waiting"]!.GetValue<string>());
+        Assert.Empty(a.Networks.At("https://hooks.slack.com/"));
+        Assert.DoesNotContain(await a.W.EventsAsync(), e => e.Kind == "announcement_approved" && !e.Actor.StartsWith("account:", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task An_approval_from_a_page_that_is_out_of_date_is_refused()
+    {
+        await using var a = await Announcing.StartAsync();
+        var slack = await a.AddOkAsync(new { network = "slack", url = SlackUrl });
+        var (post, _, revision) = await AgentSchedulesAsync(a, "Moving target");
+        var page = (await a.W.Owner.GetJsonAsync($"/api/posts/{post}/announcements")).Json!;
+        var seen = page["revision"]!.GetValue<string>();
+
+        // The agent saves a revision after the page loaded: the tap is refused, and nothing is approved.
+        await a.W.OkAsync("edit_post", new { post, base_revision = revision, title = "After you looked" });
+        var stale = await a.W.Owner.PostJsonAsync($"/api/posts/{post}/announcements/{slack}/approve", new { revision = seen, text = (string?)null }, csrf: true);
+        Assert.Equal(HttpStatusCode.Conflict, stale.Status);
+        Assert.Null((await a.AnnouncementAsync(post, slack))["approved_at"]);
+
+        // Words the agent writes after the page loaded: refused too.
+        page = (await a.W.Owner.GetJsonAsync($"/api/posts/{post}/announcements")).Json!;
+        await a.W.OkAsync("write_announcement", new { post, text = "Words you haven't read.", account = slack });
+        var unread = await a.W.Owner.PostJsonAsync($"/api/posts/{post}/announcements/{slack}/approve",
+            new { revision = page["revision"]!.GetValue<string>(), text = (string?)null }, csrf: true);
+        Assert.Equal(HttpStatusCode.Conflict, unread.Status);
+        Assert.Null((await a.AnnouncementAsync(post, slack))["approved_at"]);
+    }
+
+    [Fact]
+    public async Task Approving_again_after_a_voiding_revision_holds_and_taking_it_back_leaves_the_post_as_if_never_approved()
+    {
+        await using var a = await Announcing.StartAsync();
+        var notes = await SectionAsync(a, "Field notes");
+        var slack = await a.AddOkAsync(new { network = "slack", url = SlackUrl });
+        var discord = await a.AddOkAsync(new { network = "discord", url = DiscordUrl });
+        Assert.Equal(HttpStatusCode.OK, (await KeepToAsync(a, discord, notes)).Status); // the post is in no section
+        var (post, at, revision) = await AgentSchedulesAsync(a, "Seen twice");
+
+        // Out of the post's sections, Discord says so; the owner may still approve it for this post, their own call.
+        Assert.False((await a.AnnouncementAsync(post, discord))["in_scope"]!.GetValue<bool>());
+        Assert.True((await a.AnnouncementAsync(post, slack))["in_scope"]!.GetValue<bool>());
+        Assert.Equal(1, Assert.Single(await AheadAsync(a))!["accounts"]!.GetValue<int>()); // Discord isn't counted
+
+        Assert.Equal(HttpStatusCode.OK, (await ApproveAsync(a, post, slack)).Status);
+        await a.W.OkAsync("edit_post", new { post, base_revision = revision, title = "Edited" });
+        Assert.True((await a.AnnouncementAsync(post, slack))["approval_void"]!.GetValue<bool>());
+        Assert.Equal(HttpStatusCode.OK, (await ApproveAsync(a, post, slack)).Status); // seen as it is now
+        Assert.False((await a.AnnouncementAsync(post, slack))["approval_void"]!.GetValue<bool>());
+
+        // Approved and then taken back: the row the approval made reads as none, so the out-of-scope account stays out.
+        Assert.Equal(HttpStatusCode.OK, (await ApproveAsync(a, post, discord)).Status);
+        Assert.Equal(HttpStatusCode.OK, (await a.ActAsync(post, discord, "unapprove")).Status);
+        Assert.Equal("none", (await a.AnnouncementAsync(post, discord))["state"]!.GetValue<string>());
+        Assert.Equal(HttpStatusCode.Conflict, (await a.ActAsync(post, discord, "unapprove")).Status);
+
+        await FireAsync(a, at);
+        Assert.Equal(1, await a.PassAsync(minutes: 30));
+        Assert.Single(a.Networks.At("https://hooks.slack.com/"));
+        Assert.Equal("none", (await a.AnnouncementAsync(post, discord))["state"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Cancelled_then_approved_then_taken_back_stays_cancelled()
+    {
+        await using var a = await Announcing.StartAsync();
+        var slack = await a.AddOkAsync(new { network = "slack", url = SlackUrl });
+        var post = (await a.W.DraftAsync("Not this one", "Body."))["id"]!.GetValue<string>();
+        await a.W.OkAsync("write_announcement", new { post, text = "Agent draft.", account = slack });
+        Assert.Equal(HttpStatusCode.OK, (await a.ActAsync(post, slack, "cancel")).Status);
+        Assert.Equal(HttpStatusCode.OK, (await ApproveAsync(a, post, slack)).Status);
+        Assert.Equal(HttpStatusCode.OK, (await a.ActAsync(post, slack, "unapprove")).Status);
+        Assert.Equal("cancelled", (await a.AnnouncementAsync(post, slack))["state"]!.GetValue<string>());
+
+        Assert.Equal(HttpStatusCode.OK, (await a.W.OwnerPostAsync($"/api/posts/{post}/publish")).Status);
+        await a.PassAsync(minutes: 30);
+        Assert.Equal("cancelled", (await a.AnnouncementAsync(post, slack))["state"]!.GetValue<string>());
+        Assert.Empty(a.Networks.At("https://hooks.slack.com/"));
+    }
+
+    [Fact]
+    public async Task The_owners_words_set_back_to_the_default_still_announce_on_an_account_that_doesnt_announce_new_posts()
+    {
+        await using var a = await Announcing.StartAsync();
+        var slack = await a.AddOkAsync(new { network = "slack", url = SlackUrl });
+        Assert.Equal(HttpStatusCode.OK, (await a.W.Owner.SendAsync(HttpMethod.Patch, $"/api/blogs/{a.Blog}/social-accounts/{slack}", csrf: true,
+            body: new { auto = false })).Status);
+        var post = (await a.W.DraftAsync("Chosen by hand", "Body."))["id"]!.GetValue<string>();
+        Assert.Equal(HttpStatusCode.OK, (await a.W.Owner.SendAsync(HttpMethod.Put, $"/api/posts/{post}/announcements/{slack}", csrf: true,
+            body: new { text = "Mine." })).Status);
+        Assert.Equal(HttpStatusCode.OK, (await a.W.Owner.SendAsync(HttpMethod.Put, $"/api/posts/{post}/announcements/{slack}", csrf: true,
+            body: new { text = (string?)null })).Status);
+        Assert.Equal(HttpStatusCode.OK, (await a.W.OwnerPostAsync($"/api/posts/{post}/publish")).Status);
+        Assert.Equal(1, await a.PassAsync(minutes: 11));
+        Assert.Equal("posted", (await a.AnnouncementAsync(post, slack))["state"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task An_account_kept_to_other_sections_goes_out_when_the_owner_approved_it_for_this_post()
+    {
+        await using var a = await Announcing.StartAsync();
+        var notes = await SectionAsync(a, "Field notes");
+        var discord = await a.AddOkAsync(new { network = "discord", url = DiscordUrl });
+        Assert.Equal(HttpStatusCode.OK, (await KeepToAsync(a, discord, notes)).Status);
+        var (post, at, _) = await AgentSchedulesAsync(a, "Outside the section");
+        Assert.Equal(HttpStatusCode.OK, (await ApproveAsync(a, post, discord)).Status);
+        await FireAsync(a, at);
+        Assert.Equal(1, await a.PassAsync(minutes: 30));
+        Assert.Equal("posted", (await a.AnnouncementAsync(post, discord))["state"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Approving_ahead_is_refused_on_a_live_post_a_post_that_was_live_before_and_Patreon()
+    {
+        await using var a = await Announcing.StartAsync();
+        var slack = await a.AddOkAsync(new { network = "slack", url = SlackUrl });
+        var patreon = await a.AddOkAsync(new { network = "patreon", url = "https://www.patreon.com/someone" });
+
+        var live = await a.OwnerPublishesAsync("Live already");
+        Assert.Equal(HttpStatusCode.Conflict, (await ApproveAsync(a, live, slack)).Status);
+
+        // Taken down: it was announced (or could have been) the first time, so an approval would never be used.
+        Assert.Equal(HttpStatusCode.OK, (await a.W.OwnerPostAsync($"/api/posts/{live}/unpublish")).Status);
+        var again = await ApproveAsync(a, live, slack);
+        Assert.Equal(HttpStatusCode.Conflict, again.Status);
+        Assert.Contains("live before", again.Json!["detail"]!.GetValue<string>());
+
+        var draft = (await a.W.DraftAsync("Not yet", "Body."))["id"]!.GetValue<string>();
+        Assert.Equal(HttpStatusCode.Conflict, (await ApproveAsync(a, draft, patreon)).Status);
+        Assert.Equal(HttpStatusCode.OK, (await ApproveAsync(a, draft, slack)).Status);
+        Assert.Contains(await a.W.EventsAsync(), e => e.Kind == "announcement_approved");
+    }
+
     [Fact]
     public async Task Words_an_agent_wrote_wait_for_the_owner_even_on_a_post_the_owner_published()
     {

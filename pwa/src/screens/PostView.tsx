@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { api, when, type Check, type PostDetail, type RevisionContent } from '../api';
+import { api, toDate, when, type Check, type PostDetail, type RevisionContent } from '../api';
 import { CheckSummary } from '../components/Check';
 import { Icon } from '../components/Icon';
 import { Confirm, Notice, Preview, StatusPill, useAction } from '../components/ui';
@@ -43,7 +43,7 @@ export function PostView({ id, blog }: { id: string; blog: string }) {
       <p class="quiet">
         Revision {post.revision_number} · changed {when(post.updated_at)}
         {post.status === 'live' && <> · <a href={`/posts/${post.slug}`} target="_blank" rel="noopener">open on the site</a></>}
-        {post.status === 'scheduled' && post.publish_at && <> · goes live {new Date(post.publish_at + 'Z').toLocaleString()}</>}
+        {post.status === 'scheduled' && post.publish_at && <> · goes live {toDate(post.publish_at).toLocaleString()}</>}
       </p>
 
       {detail.byline && (
@@ -147,7 +147,7 @@ export function PostView({ id, blog }: { id: string; blog: string }) {
       {post.status !== 'trash' && owner && (
         <>
           <h2>Announce</h2>
-          <Announcements post={post.id} status={post.status} />
+          <Announcements post={post.id} status={post.status} revision={post.revision} />
         </>
       )}
 

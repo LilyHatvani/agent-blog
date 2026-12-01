@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'preact/hooks';
-import { api, when, type Invitation, type Person } from '../api';
+import { api, toDate, when, type Invitation, type Person } from '../api';
 import { Icon } from '../components/Icon';
 import { Confirm, GuideLink, Notice, useAction } from '../components/ui';
 
-const day = (at: string) => new Date(at.endsWith('Z') ? at : at + 'Z').toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+const day = (at: string) => toDate(at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 const roleName = { owner: 'Owner', editor: 'Editor', writer: 'Writer' } as const;
 const invitationState = { pending: 'waiting', accepted: 'accepted', expired: 'ran out', withdrawn: 'withdrawn' } as const;
 
@@ -80,7 +80,7 @@ export function People({ blog }: { blog: string }) {
       {link ? (
         <div class="card form">
           <strong>The link, for one {link.role}</strong>
-          <span class="quiet small">Send it however you like. It is shown only now, works once, until {new Date(link.expires_at + (link.expires_at.endsWith('Z') ? '' : 'Z')).toLocaleDateString()}.</span>
+          <span class="quiet small">Send it however you like. It is shown only now, works once, until {toDate(link.expires_at).toLocaleDateString()}.</span>
           <input class="mono" readOnly value={link.url} aria-label="Invitation link" onFocus={(e) => (e.target as HTMLInputElement).select()} />
           <div class="row end">
             <button class="ghost" onClick={() => { setLink(null); setCopied(false); }}>Done</button>

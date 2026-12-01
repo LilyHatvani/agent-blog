@@ -96,7 +96,7 @@ export function Announce({ blog }: { blog: string }) {
               <div class="card-head"><strong>{w.post_title ?? 'A post'}</strong><span class="quiet small">{when(w.updated_at)}</span></div>
               <span class="quiet small">{w.account_label ?? 'An account'}: </span>
               <span class={w.state === 'waiting' ? 'small' : 'small danger-text'}>{w.state === 'waiting'
-                ? (w.why_waiting === 'manual' ? 'copy it to Patreon, then It\'s there.' : w.why_waiting === 'agent_text' ? 'an agent wrote what to say. Read it, then Announce.' : 'an agent published it. Read it, then Announce.')
+                ? (w.why_waiting === 'manual' ? 'copy it to Patreon, then It\'s there.' : w.why_waiting === 'agent_text' ? 'an agent wrote what to say. Read it, then Announce.' : w.why_waiting === 'changed_after_approval' ? 'an agent changed the post after you approved it. Read it, then Announce.' : 'an agent published it. Read it, then Announce.')
                 : w.state === 'unconfirmed' ? "its answer was lost. Look there, then Send again or It's there." : `failed. ${w.error ?? ''}`}</span>
             </a>
           ))}

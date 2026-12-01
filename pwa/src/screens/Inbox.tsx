@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { api, type AnnounceScreen, statusName, when, type Decision, type PostSummary, type Request, type TermRef, type BlogRequest } from '../api';
+import { api, type AnnounceScreen, statusName, toDate, when, type Decision, type PostSummary, type Request, type TermRef, type BlogRequest } from '../api';
 import { Diff } from '../components/Diff';
 import { Editor, type Draft } from '../components/Editor';
 import { CheckSummary } from '../components/Check';
@@ -19,20 +19,22 @@ export function Inbox({ blog, onCount }: { blog: string; onCount: (n: number) =>
   const [requests, setRequests] = useState<Request[] | null>(null);
   const [review, setReview] = useState<PostSummary[]>([]);
   const [announce, setAnnounce] = useState<AnnounceScreen['attention']>([]);
+  const [ahead, setAhead] = useState<AnnounceScreen['ahead']>([]);
   const [others, setOthers] = useState<BlogRequest[]>([]);
   const [load, setLoad] = useState<string | null>(null);
 
   const refresh = () =>
-    Promise.all([api.requests(), api.posts(blog, 'review'), api.announce(blog).then((a) => a.attention).catch(() => []),
+    Promise.all([api.requests(), api.posts(blog, 'review'), api.announce(blog).catch(() => null),
       api.blogRequests().catch(() => [] as BlogRequest[])])
       .then(([r, p, a, b]) => {
         const mine = r.filter((q) => q.blog === blog);
         const blogs = b.filter((q) => q.blog === blog);
         setRequests(mine);
         setReview(p);
-        setAnnounce(a);
+        setAnnounce(a?.attention ?? []);
+        setAhead(a?.ahead ?? []);
         setOthers(blogs);
-        onCount(mine.length + a.length + blogs.length);
+        onCount(mine.length + (a?.attention.length ?? 0) + (a?.ahead.length ?? 0) + blogs.length);
       })
       .catch((e) => setLoad(e.message));
 
@@ -44,20 +46,26 @@ export function Inbox({ blog, onCount }: { blog: string; onCount: (n: number) =>
   return (
     <>
       <h1>Inbox</h1>
-      {requests.length === 0 && review.length === 0 && announce.length === 0 && others.length === 0 && (
+      {requests.length === 0 && review.length === 0 && announce.length === 0 && ahead.length === 0 && others.length === 0 && (
         <Empty>Nothing needs you. When an agent asks for something above its level, it shows up here.</Empty>
       )}
       {requests.length > 0 && <h2>Waiting for you</h2>}
       {requests.map((q) => <RequestCard key={q.id} q={q} onDone={refresh} />)}
       {others.length > 0 && <h2>The blog</h2>}
       {others.map((q) => <BlogRequestCard key={q.id} q={q} onDone={refresh} />)}
-      {announce.length > 0 && <h2>Announcements</h2>}
+      {(announce.length > 0 || ahead.length > 0) && <h2>Announcements</h2>}
       {announce.map((w) => (
         <a class="card link" href={`#/posts/${w.post}`} key={w.id}>
           <div class="card-head"><strong>{w.post_title ?? 'A post'}</strong><span class="quiet small">{w.account_label}</span></div>
           <span class={w.state === 'waiting' ? 'quiet small' : 'small danger-text'}>{w.state === 'waiting'
-            ? (w.why_waiting === 'manual' ? 'For Patreon: copy it there, then It\'s there.' : w.why_waiting === 'agent_text' ? 'An agent wrote what to say: read it, then Announce.' : 'An agent published it: read what will be posted, then Announce.')
+            ? (w.why_waiting === 'manual' ? 'For Patreon: copy it there, then It\'s there.' : w.why_waiting === 'agent_text' ? 'An agent wrote what to say: read it, then Announce.' : w.why_waiting === 'changed_after_approval' ? 'An agent changed the post after you approved it: read it, then Announce.' : 'An agent published it: read what will be posted, then Announce.')
             : w.state === 'unconfirmed' ? "May not have gone out: look, then Send again or It's there." : `Failed: ${w.error ?? ''}`}</span>
+        </a>
+      ))}
+      {ahead.map((x) => (
+        <a class="card link" href={`#/posts/${x.post}`} key={`ahead-${x.post}`}>
+          <div class="card-head"><strong>{x.post_title}</strong><span class="quiet small">goes live {when(x.publish_at)}</span></div>
+          <span class="quiet small">Approve what it will post now, or {x.accounts === 1 ? 'its announcement waits' : `its ${x.accounts} announcements wait`} for you when it goes live.</span>
         </a>
       ))}
       {review.length > 0 && <h2>Ready for review</h2>}
@@ -110,7 +118,7 @@ function RequestCard({ q, onDone }: { q: Request; onDone: () => void }) {
       </div>
       <span class="quiet">{when(q.created_at)}</span>
       {q.action === 'schedule' && q.proposal?.at && (
-        <p>For <strong>{new Date(q.proposal.at).toLocaleString()}</strong>.</p>
+        <p>For <strong>{toDate(q.proposal.at).toLocaleString()}</strong>.</p>
       )}
       {q.action === 'edit' && q.proposal && (
         <>

@@ -236,12 +236,23 @@ export interface AnnounceScreen {
   available: boolean; reason: string | null; delay_minutes: number; networks: Network[]; accounts: SocialAccount[];
   attention: { id: string; post: string; post_title: string | null; account: string; account_label: string | null;
     state: AnnouncementState; why_waiting: string | null; error: string | null; updated_at: string }[];
+  /** Scheduled posts whose announcements would wait for the owner when they go live, unless approved now. */
+  ahead: { post: string; post_title: string; publish_at: string; accounts: number }[];
 }
 export interface Announcement {
-  account: SocialAccount; id: string | null; state: AnnouncementState; why_waiting: 'agent_published' | 'agent_text' | 'manual' | null;
+  account: SocialAccount; id: string | null; state: AnnouncementState; why_waiting: 'agent_published' | 'agent_text' | 'manual' | 'changed_after_approval' | null;
   text: string | null; text_by: string | null; text_by_label: string | null; due_at: string | null; attempts: number;
   url: string | null; error: string | null; notes: string[]; sent_at: string | null; composed: Composed | null; credentials_open: boolean;
   emails: { queued: number; sent: number; waiting: number; failed: number; skipped: number } | null;
+  /** The account announces this post by its sections: kept to none, or to one the post is in. */
+  in_scope: boolean;
+  /** Approved ahead, before the post was live; void when an agent revised the post since. */
+  approved_at: string | null; approval_void: boolean;
+}
+export interface PostAnnouncements {
+  post: string; status: Status; link: string | null; announcements: Announcement[]; revision: string;
+  /** Who set the schedule while it is scheduled; was_live: it went live before, so it isn't announced again on its own. */
+  scheduled_by: 'owner' | 'agent' | null; publish_at: string | null; was_live: boolean;
 }
 export interface NewSocialAccount {
   network: Network; label?: string; handle?: string; password?: string; instance?: string; token?: string; url?: string; chat?: string;
@@ -379,13 +390,16 @@ export const api = {
   removeSubscriber: (blog: string, id: string) => call<unknown>('DELETE', `/api/blogs/${blog}/subscribers/${id}`),
   testEmail: (blog: string, account: string, to: string) =>
     call<{ sent: boolean; outcome: string; message: string | null }>('POST', `/api/blogs/${blog}/social-accounts/${account}/test`, { to }),
-  announcements: (post: string) => call<{ post: string; status: Status; link: string | null; announcements: Announcement[] }>('GET', `/api/posts/${post}/announcements`),
+  announcements: (post: string) => call<PostAnnouncements>('GET', `/api/posts/${post}/announcements`),
   composeAnnouncement: (post: string, account: string, text: string | null) =>
     call<Composed>('POST', `/api/posts/${post}/announcements/${account}/compose`, { text }),
   writeAnnouncement: (post: string, account: string, text: string | null) =>
     call<{ id: string; state: AnnouncementState; text: string | null; composed: Composed }>('PUT', `/api/posts/${post}/announcements/${account}`, { text }),
-  announcementAction: (post: string, account: string, action: 'send' | 'resend' | 'done' | 'cancel') =>
+  announcementAction: (post: string, account: string, action: 'send' | 'resend' | 'done' | 'cancel' | 'unapprove') =>
     call<unknown>('POST', `/api/posts/${post}/announcements/${account}/${action}`),
+  /** "Announce when it's live": what the page showed, the post's revision and this account's words (null: the default). */
+  approveAnnouncement: (post: string, account: string, revision: string, text: string | null) =>
+    call<unknown>('POST', `/api/posts/${post}/announcements/${account}/approve`, { revision, text }),
   notifications: (blog: string) => call<Notifications>('GET', `/api/blogs/${blog}/notifications`),
   addChannel: (blog: string, c: NewChannel) => call<{ channel: Channel; signing_secret: string | null }>('POST', `/api/blogs/${blog}/channels`, c),
   changeChannel: (blog: string, id: string, change: { label?: string; events?: string[]; detail?: 'full' | 'minimal'; enabled?: boolean }) =>
@@ -425,9 +439,18 @@ export function bytes(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
+/**
+ * A server time as a Date. The server sends UTC, sometimes with its zone ("…Z", "…+00:00") and sometimes without; one
+ * without is UTC, never local. Adding "Z" to one that has it already is an Invalid Date (the Posts list's "Goes live
+ * Invalid Date", 2026-12-01).
+ */
+export function toDate(iso: string): Date {
+  return new Date(/(Z|[+-]\d{2}:?\d{2})$/.test(iso) ? iso : iso + 'Z');
+}
+
 export function when(iso: string | null): string {
   if (!iso) return '';
-  const d = new Date(iso.endsWith('Z') || iso.includes('+') ? iso : iso + 'Z');
+  const d = toDate(iso);
   const now = Date.now();
   const minutes = Math.round((now - d.getTime()) / 60000);
   if (minutes >= 0 && minutes < 1) return 'just now';
