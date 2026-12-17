@@ -45,7 +45,7 @@ public sealed class BlogExport(Db db, Bucket bucket, Sealer sealer, Subscribers 
             withheld: ("oauth_authorization_id", "the connection's sign-in grant: tokens never travel, so it arrives revoked")),
         ExportTable.Of("media", "id blog_id status content_type size_bytes sha256 filename alt source_url upload_expires_at created_by created_at ready_at trashed_at trashed_by", scope: Scope),
         ExportTable.Of("post", "id blog_id slug status current_revision_id publish_at scheduled_by published_at trashed_at trashed_by status_before_trash created_at updated_at import_source import_updated_at import_revision_id source_feed_id", scope: Scope),
-        ExportTable.Of("post_revision", "id blog_id post_id number title body_md excerpt actor created_at term_ids suggested_terms", orderBy: "post_id, number", scope: Scope),
+        ExportTable.Of("post_revision", "id blog_id post_id number title body_md excerpt actor created_at term_ids suggested_terms share_image", orderBy: "post_id, number", scope: Scope),
         ExportTable.Of("approval_request", "id blog_id connection_id action post_id pinned_revision_id payload state created_at decided_at decided_by decision_note", scope: Scope),
         ExportTable.Of("blog_request", "id blog_id connection_id action media_id payload pinned state created_at decided_at decided_by decision_note", scope: Scope),
         ExportTable.Of("owner_note", "id blog_id kind note post_id request_id written_by created_at retired_at", scope: Scope),
@@ -222,7 +222,16 @@ public sealed class BlogExport(Db db, Bucket bucket, Sealer sealer, Subscribers 
             }
             foreach (var m in media) await Insert("media", m);
             foreach (var table in new[] { "post", "post_revision", "approval_request", "blog_request", "owner_note", "import_author", "author_fold" })
-                foreach (var row in doc.Rows(table)) await Insert(table, row);
+                foreach (var row in doc.Rows(table))
+                {
+                    // An export from before the shared-picture choice (0036) has none: a missing key would insert NULL
+                    // (the insert reads rows through jsonb_populate_record), so it lands as the default; a value the
+                    // column doesn't take (a tampered export) lands as the default too, never failing the restore.
+                    if (table == "post_revision" && !Posts.PostService.IsShareImage(
+                            row["share_image"] is JsonValue v && v.GetValueKind() == JsonValueKind.String ? v.GetValue<string>() : null))
+                        row["share_image"] = Posts.PostService.ShareAuto;
+                    await Insert(table, row);
+                }
             // An old address is only ever a path on this blog: an unsafe target (a backslash a browser reads as '//host',
             // a control character) is left out, never planted as a redirect off-site (docs/specs/old-addresses.md).
             foreach (var row in doc.Rows("old_address"))

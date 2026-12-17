@@ -94,6 +94,10 @@ function describe(e: HistoryEvent) {
     case 'import_started': return <>started an import from Echo of Dreams</>;
     case 'import_finished': return <>finished importing from Echo of Dreams</>;
     case 'import_failed': return <>stopped importing from Echo of Dreams: {String(p.error ?? '')}</>;
+    case 'announcements_read': {
+      const n = (p.announcements as unknown[] | undefined)?.length ?? 0;
+      return <>marked {n === 1 ? 'an announcement' : `${n} announcements`} in the Inbox as read</>;
+    }
     default: return <>{e.kind.replaceAll('_', ' ')} {post}</>;
   }
 }

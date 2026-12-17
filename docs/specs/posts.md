@@ -19,7 +19,9 @@ Every save is a new revision, numbered per post, naming its actor (`connection:�
 edited or deleted (the database refuses it, even for the schema owner). A write names the revision it read
 (`base_revision`): if the post moved on, it's refused with `stale_revision` and the current revision id, never
 silently overwritten. The owner puts an old revision back as a **new** revision with its content, so history keeps
-both.
+both. A revision's content is its title, body, excerpt, terms and shared-picture choice (`share_image`,
+[social.md](social.md)); an edit that leaves a field out carries it over, an approved agent edit and an import update
+included.
 
 A **title** is 1–300 characters on **one line**: a tab or a line break in it is refused ("title is one line"). It also
 reaches the XML feeds, so a character XML 1.0 can't carry (U+0000–U+001F but tab, LF and CR; a lone surrogate; U+FFFE,

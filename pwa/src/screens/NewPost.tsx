@@ -2,6 +2,7 @@ import { useState } from 'preact/hooks';
 import { api } from '../api';
 import { Icon } from '../components/Icon';
 import { Editor } from '../components/Editor';
+import { DownloadCard } from '../components/LinkPreview';
 
 /** A new draft written in the app: a revision with the writer's name on it. Publishing is a step of its own. */
 export function NewPost({ blog }: { blog: string }) {
@@ -22,6 +23,10 @@ export function NewPost({ blog }: { blog: string }) {
             .finally(() => setBusy(false));
         }}>
         <p class="quiet small">It stays a draft, seen only in this app, until it is published.</p>
+        <div class="row nowrap">
+          <DownloadCard why="The card is drawn from the saved title: give it a title and save the draft first." />
+          <span class="quiet small">Its link card, once the draft is saved.</span>
+        </div>
       </Editor>
     </>
   );

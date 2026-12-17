@@ -48,7 +48,8 @@ export function App() {
   const [blogId, setBlogId] = useState<string | null>(() => {
     try { return localStorage.getItem('agent-blog.blog'); } catch { return null; }
   });
-  const [waiting, setWaiting] = useState(0);
+  // The Inbox's count per blog: an answer for one blog (even one that lands after switching) never shows on another.
+  const [waitingBy, setWaitingBy] = useState<Record<string, number>>({});
   const [stopped, setStopped] = useState<string[]>([]);
 
   useEffect(() => {
@@ -95,6 +96,7 @@ export function App() {
   const role = blog.role;
   // The owner's and an editor's start is the Inbox (what waits for them to decide); a writer's is Posts.
   const [top, second] = route.length === 0 && role === 'writer' ? ['posts'] : route;
+  const waiting = waitingBy[blog.id] ?? 0;
   let screen;
   if (role !== 'owner' && ownerOnly.has(top ?? '') || (role === 'writer' && top === 'history') || (role !== 'owner' && top === 'account' && (second === 'people' || second === 'import' || second === 'sections')))
     screen = <Notice kind="info">That screen is the owner's. <a href="#/posts">Posts</a></Notice>;
@@ -108,7 +110,11 @@ export function App() {
     case 'integrations': screen = <Integrations blog={blog.id} />; break;
     case 'account': screen = second === 'people' ? <People blog={blog.id} /> : second === 'import' ? <Import blog={blog.id} /> : second === 'sections' ? <Sections blog={blog.id} /> : <Account me={me} blogId={blog.id} role={role} blogTitle={blog.title} onRenamed={(title) =>
       setMe({ ...me, blogs: me.blogs.map((b) => (b.id === blog.id ? { ...b, title } : b)) })} />; break;
-    default: screen = <Inbox blog={blog.id} onCount={setWaiting} />;
+    // Keyed by blog: another blog's Inbox starts empty, never showing (or counting) this one's.
+    default: {
+      const id = blog.id;
+      screen = <Inbox key={id} blog={id} onCount={(n) => setWaitingBy((w) => ({ ...w, [id]: n }))} />;
+    }
   }
 
   return (

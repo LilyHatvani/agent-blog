@@ -113,6 +113,39 @@ the words with the link under them, **Copy this**, **Open Patreon** and **It's t
 **Announce** on it is refused with how, and **It's there** marks it posted (making the row if there was none), so the
 Posts list shows Patreon beside the post. The owner is told it waits, as for any waiting announcement.
 
+### In the Inbox
+
+Owner, 2026-12-17: *"Inbox on blog is getting filled with Patreon announcements with no way to dismiss them or mark
+them as read."* Every announcement that needs the owner (waiting, unconfirmed, failed) is listed in the Inbox under
+**Announcements**, and each one now carries its own way out, so the owner need not open the post:
+
+- **Mark read** (one) and **Mark all read** (every unread announcement listed): it stays listed, under **Read**, until
+  it is settled, and stops counting. The mark is the server's (`announcement.read_at`, `read_by`;
+  `POST /api/blogs/{id}/announce/read` with `{ "seen": [{ "id", "updated_at", "post_revision" }] }`), so it holds
+  across a reload and on the owner's other devices, and the Inbox's count is the server's `unread` (every unread one,
+  not only the 50 listed).
+- **Read means read as it is now.** A mark sends back each announcement as the Inbox showed it (its `updated_at` and
+  its post's `post_revision`), and only one still exactly so is marked (`read_seen_at`, `read_revision`): nothing is
+  marked read unseen, even when a write read its clock before the owner looked and landed after. Once read, it is
+  unread again when the row changes (it failed, someone rewrote its words, the owner's own included, it waits again)
+  or the post gets a new revision (the words it would post come from the post).
+- One event per mark (`announcements_read`, on the blog, with the ids), so marking all read is one line in History.
+- **Dismiss** is the existing decision for that state, named for it: **Don't announce** on a waiting or failed one
+  (`cancelled`, kept with its history; Send on the post's page still sends it), **It's there** on an unconfirmed one
+  and on Patreon (posted by hand). It's there on Patreon needs the post live: on a post taken down it shows disabled,
+  saying so (`post_live` on each row).
+- When the Inbox can't reach the server, it keeps what it showed and its count, and before it has shown anything it
+  leaves the app's count alone; it never reads a failed call as "no announcements". A 404 (an editor, who doesn't
+  announce) is the server's answer: none. Each blog's Inbox and count are its own: switching blogs starts it empty,
+  and an answer for one blog never lands on another's count.
+- Taking the post down (unpublish, trash) doesn't make a read announcement unread: it changes neither the row nor the
+  post's revision. Its card then shows It's there disabled, saying the post isn't live.
+- An agent's edit request that changes the shared picture ([social.md](social.md)) says so on its Inbox card
+  ("Link preview: before → after"), like the title and summary.
+- Patreon makes one entry per new post per Patreon account, on its first publication, never per sync or renewal:
+  Patreon has no sync here. What decides whether a post makes one is the account's **announce new posts** switch and
+  its sections, on the Announce screen.
+
 ## What it says
 
 - By default: the post's **title**, then its **excerpt**, then the link, then the post's **tags** as hashtags where the
@@ -164,6 +197,8 @@ A failed announcement can be sent again by the owner. Every change writes an eve
       both with its link's preview, after the wait; a month later Threads still posts (its token renewed itself).
 - [ ] As an owner, I add Patreon, and each new post waits on its page with the words to copy; after I post them on
       Patreon and tap It's there, the Posts list shows Patreon on it.
+- [ ] As an owner, I mark a Patreon announcement read, or all of them, from the Inbox; the count drops and stays down
+      after a reload and on my phone; I dismiss one (Don't announce) or tap It's there without opening the post.
 - [ ] As an owner, when my agent schedules a post, I see it in the Inbox, open it, tap Announce when it's live on each
       account, and when the schedule fires the announcements go out after the wait without my coming back.
 - [ ] As an owner, a post in my Personal section doesn't show my Discord kept to Echo of Dreams among its accounts,

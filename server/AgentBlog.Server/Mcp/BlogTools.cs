@@ -237,10 +237,11 @@ public sealed class BlogTools(IHttpContextAccessor http, Db db, IConfiguration c
         [Description("New excerpt.")] string? excerpt = null,
         [Description("Replaces the post's categories with these names, a list like [\"Guides\"]; leave out to keep them.")] JsonElement? categories = null,
         [Description("Replaces the post's tags with these names, a list like [\"mcp\"]; leave out to keep them.")] JsonElement? tags = null,
+        [Description("The picture a shared link shows: \"auto\" (the post's first picture, else its generated card) or \"card\" (always the card). Leave out to keep it.")] string? share_image = null,
         CancellationToken ct = default) =>
         Run(async caller => TermNames(categories, "categories", out var c) is { } bad ? bad : TermNames(tags, "tags", out var t) is { } bad2 ? bad2
             : Guid.TryParse(base_revision, out var b)
-            ? Result(await posts.EditAsync(Actor.Agent(caller), post, b, title, body_md, excerpt, ct, c, t))
+            ? Result(await posts.EditAsync(Actor.Agent(caller), post, b, title, body_md, excerpt, ct, c, t, share_image))
             : Error("invalid_argument", "base_revision is the revision id from read_post."));
 
     [McpServerTool(Name = "submit_for_review", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false)]
@@ -510,6 +511,8 @@ public sealed class BlogTools(IHttpContextAccessor http, Db db, IConfiguration c
         suggested_to_owner = p.Suggested.Select(x => new { kind = x.Kind, name = x.Name }),
         revision = p.RevisionId, revision_number = p.RevisionNumber, publish_at = p.PublishAt, published_at = p.PublishedAt,
         updated_at = p.UpdatedAt,
+        // The picture a shared link shows (docs/specs/social.md): auto (its first own picture, else its card) or card.
+        share_image = p.ShareImage,
     };
 
     private static object RequestJson(RequestView q) => new

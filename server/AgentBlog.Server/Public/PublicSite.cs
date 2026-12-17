@@ -22,7 +22,8 @@ public static class PublicSite
     /// <summary>A reader's theme preview, for this browser (docs/specs/themes.md): a session cookie, never an account setting.</summary>
     public const string PreviewCookie = "blog_theme";
 
-    private sealed record PublicPost(Guid Id, string Slug, string Title, string Excerpt, string BodyMd, DateTime PublishedAt, DateTime UpdatedAt, string? SourceFeedId, string TermsJson);
+    private sealed record PublicPost(Guid Id, string Slug, string Title, string Excerpt, string BodyMd, DateTime PublishedAt, DateTime UpdatedAt, string? SourceFeedId,
+        string TermsJson, string ShareImage);
 
     private sealed record PublicTerm(Guid Id, string Kind, string Slug, string Name, string Description);
 
@@ -125,7 +126,7 @@ public static class PublicSite
             var model = Model(blog, Meta(blog, post.Title, description, PostUrl(blog, post.Slug), "article",
                 Iso(post.PublishedAt), noindex: false));
             var image = await Social.PostImageAsync(db, blog.Id, blog.Title, CardTheme(theme, blog), blog.Url, post.Slug, post.Title,
-                post.BodyMd, post.PublishedAt, ctx.RequestAborted);
+                post.BodyMd, post.PublishedAt, post.ShareImage, ctx.RequestAborted);
             Image(model, image);
             var terms = Posts.Taxonomy.Parse(post.TermsJson);
             var meta = (Dictionary<string, object?>)model["meta"]!;
@@ -382,14 +383,24 @@ public static class PublicSite
                 : $"SELECT {columns} FROM blog WHERE hidden_at IS NULL AND slug = @slug",
             new { slug }), ctx.RequestAborted);
         if (row is not { } b) return null;
-        var url = domain is { Length: > 0 }
-            ? $"https://{b.Slug}.{domain}/"
+        return new SiteBlog(b.Id, b.Slug, b.Title, b.Description, BlogUrl(ctx, config, b.Slug), b.Theme, b.ThemePicker);
+    }
+
+    /// <summary>
+    /// A blog's public address as its pages state it: the hosted subdomain, else the server's public address, else the
+    /// address this request came to. The app's card download draws the same host as the public card.
+    /// </summary>
+    public static string BlogUrl(HttpContext ctx, IConfiguration config, string slug)
+    {
+        var domain = config["Blog:Hosting:Domain"]?.Trim('.').ToLowerInvariant();
+        return domain is { Length: > 0 }
+            ? $"https://{slug}.{domain}/"
             : (config["Blog:PublicUrl"] is { Length: > 0 } p ? p.TrimEnd('/') + "/" : $"{ctx.Request.Scheme}://{ctx.Request.Host}/");
-        return new SiteBlog(b.Id, b.Slug, b.Title, b.Description, url, b.Theme, b.ThemePicker);
     }
 
     private static readonly string SelectLive = $"""
-        SELECT p.id, p.slug, r.title, r.excerpt, r.body_md, p.published_at, p.updated_at, p.source_feed_id, {Posts.PostService.TermsOf("r.term_ids")} AS terms_json
+        SELECT p.id, p.slug, r.title, r.excerpt, r.body_md, p.published_at, p.updated_at, p.source_feed_id, {Posts.PostService.TermsOf("r.term_ids")} AS terms_json,
+               r.share_image
         FROM post p JOIN post_revision r ON r.id = p.current_revision_id
         WHERE p.blog_id = @blogId AND p.status = 'live'
         """;
@@ -645,7 +656,7 @@ public static class PublicSite
     // ------------------------------------------------------------------------------------------- link cards
 
     /// <summary>Cards are drawn in the blog's own theme, never a reader's preview of another.</summary>
-    private static string CardTheme(Theme theme, SiteBlog blog) => theme.Exists(blog.Theme) ? blog.Theme : Theme.Default;
+    private static string CardTheme(Theme theme, SiteBlog blog) => Social.CardTheme(theme, blog.Theme);
 
     private static Cards.CardText PostCardText(SiteBlog blog, PublicPost p) => Social.PostCardText(blog.Title, blog.Url, p.Title, p.PublishedAt);
 

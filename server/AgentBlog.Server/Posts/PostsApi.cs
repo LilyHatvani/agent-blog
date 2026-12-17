@@ -42,9 +42,31 @@ public static class PostsApi
                 revisions = revisions!.Select(r => new { id = r.Id, number = r.Number, title = r.Title, by = r.Actor, by_label = r.ActorLabel, at = r.CreatedAt }),
                 // What readers see under the title (docs/specs/bylines.md), and whether the blog shows it at all.
                 byline = await bylines.ForPostAsync(blogId, id, ctx.RequestAborted) is { } b ? Bylines.Json(b) : null,
+                // The picture "auto" would share (the post's first own, ready picture), as its path here; null: the card.
+                first_picture = await Social.FirstPicturePathAsync(db, blogId, post.BodyMd ?? "", ctx.RequestAborted) is { } first
+                    ? new { path = first.Path, alt = first.Alt } : null,
                 bylines_on = await bylines.OnAsync(blogId, ctx.RequestAborted),
                 can = await CanAsync(db, ctx, member, post!),
             });
+        });
+
+        // The post's link card as a PNG download (docs/specs/social.md § The card in the app), for the people on its blog,
+        // in any state: a draft's card is drawn here and nowhere public. Never cached anywhere (private, no-store), and the
+        // path has no .png, so no cache rule keyed on the extension holds it. A live post's is byte-identical to its
+        // public card; a post not yet live is dated today, as an announcement's card is.
+        api.MapGet("/posts/{id:guid}/card", async (HttpContext ctx, Guid id, PostService posts, Db db, Theme theme,
+            AgentBlog.Public.Cards.LinkCards cards, IConfiguration config, TimeProvider clock) =>
+        {
+            if (await MemberOfPostAsync(db, ctx, id) is not { } member) return NotFound();
+            if (await posts.ReadAsync(member.BlogId, id.ToString(), ctx.RequestAborted) is not { } post) return NotFound();
+            var blog = (await db.ReadAsync(tx => tx.One<(string Slug, string Title, string Theme)>(
+                "SELECT slug, title, coalesce(settings->>'theme', '') AS theme FROM blog WHERE id = @BlogId", member), ctx.RequestAborted))!;
+            var blogUrl = PublicSite.BlogUrl(ctx, config, blog.Slug);
+            var text = Social.PostCardText(blog.Title, blogUrl, post.Title, post.PublishedAt ?? clock.GetUtcNow().UtcDateTime);
+            var h = ctx.Response.Headers;
+            h.CacheControl = "private, no-store";
+            h["X-Content-Type-Options"] = "nosniff";
+            return Results.File(cards.Render(Social.CardTheme(theme, blog.Theme), text), "image/png", $"{post.Slug}.png");
         });
 
         api.MapGet("/posts/{id:guid}/revisions/{revisionId:guid}", async (HttpContext ctx, Guid id, Guid revisionId, PostService posts, Db db) =>
@@ -128,7 +150,7 @@ public static class PostsApi
             if (body.BaseRevision is not { } baseRevision)
                 return SignIn.Problem(400, "invalid_argument", "base_revision is the revision you read.");
             return Result(await posts.EditAsync(Person(ctx, member), id.ToString(), baseRevision,
-                body.Title, body.BodyMd, body.Excerpt, ctx.RequestAborted, body.Categories, body.Tags));
+                body.Title, body.BodyMd, body.Excerpt, ctx.RequestAborted, body.Categories, body.Tags, body.ShareImage));
         });
 
         // A new post written in the app: the owner's, an editor's or a writer's draft, a revision named after them.
@@ -265,7 +287,8 @@ public static class PostsApi
         [property: JsonPropertyName("body_md")] string? BodyMd,
         [property: JsonPropertyName("excerpt")] string? Excerpt,
         [property: JsonPropertyName("categories")] string[]? Categories = null,
-        [property: JsonPropertyName("tags")] string[]? Tags = null);
+        [property: JsonPropertyName("tags")] string[]? Tags = null,
+        [property: JsonPropertyName("share_image")] string? ShareImage = null);
 
     public sealed record NewCategoryBody(
         [property: JsonPropertyName("name")] string? Name,
@@ -327,6 +350,7 @@ public static class PostsApi
         id = p.Id, slug = p.Slug, status = p.Status, title = p.Title, excerpt = p.Excerpt, revision = p.RevisionId,
         revision_number = p.RevisionNumber, publish_at = p.PublishAt, published_at = p.PublishedAt, updated_at = p.UpdatedAt,
         terms = p.Terms.Select(TermJson), suggested = p.Suggested.Select(x => new { kind = x.Kind, name = x.Name }),
+        share_image = p.ShareImage,
     };
 
     private static object TermJson(TermRef t) => new { kind = t.Kind, slug = t.Slug, name = t.Name };
@@ -366,14 +390,17 @@ public static class PostsApi
                 ? new
                 {
                     title = Str("title"), excerpt = Str("excerpt"), body_md = Str("body_md"), html = (string?)Markdown.ToHtml(Str("body_md") ?? ""), at = (string?)null,
+                    // The picture a shared link shows; a request from before the choice existed keeps the post's own.
+                    share_image = PostService.IsShareImage(Str("share_image")) ? Str("share_image") : q.CurrentShareImage,
                     terms = (object?)Taxonomy.Parse(q.ProposedTermsJson).Select(TermJson),
                     suggested = (object?)(p.TryGetProperty("suggested_terms", out var sg) ? Taxonomy.ParseSuggested(sg.GetRawText()).Select(x => new { kind = x.Kind, name = x.Name }) : null),
                 }
                 : q.Action == "schedule"
-                    ? new { title = (string?)null, excerpt = (string?)null, body_md = (string?)null, html = (string?)null, at = Str("at"), terms = (object?)null, suggested = (object?)null }
+                    ? new { title = (string?)null, excerpt = (string?)null, body_md = (string?)null, html = (string?)null, at = Str("at"), share_image = (string?)null, terms = (object?)null, suggested = (object?)null }
                     : null,
             // What the post says now, so the app can show exactly what an edit changes.
-            current = q.Action == "edit" ? new { title = q.PostTitle, excerpt = q.CurrentExcerpt, body_md = q.CurrentBodyMd, terms = Taxonomy.Parse(q.CurrentTermsJson).Select(TermJson) } : null,
+            current = q.Action == "edit" ? new { title = q.PostTitle, excerpt = q.CurrentExcerpt, body_md = q.CurrentBodyMd, share_image = q.CurrentShareImage,
+                terms = Taxonomy.Parse(q.CurrentTermsJson).Select(TermJson) } : null,
         };
     }
 

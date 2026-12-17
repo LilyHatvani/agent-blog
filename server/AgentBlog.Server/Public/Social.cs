@@ -21,7 +21,13 @@ public static partial class Social
     private static partial Regex MediaPath();
 
     /// <summary>The first picture in the post that is this blog's own and ready, as an absolute address; null if none.</summary>
-    public static async Task<ShareImage?> FirstPictureAsync(Db db, Guid blogId, string bodyMd, string blogUrl, CancellationToken ct)
+    public static async Task<ShareImage?> FirstPictureAsync(Db db, Guid blogId, string bodyMd, string blogUrl, CancellationToken ct) =>
+        await FirstPicturePathAsync(db, blogId, bodyMd, ct) is { } first
+            ? new ShareImage(new Uri(new Uri(blogUrl), first.Path).AbsoluteUri, first.Alt, null, null)
+            : null;
+
+    /// <summary>The same picture as its path on the blog (<c>/media/{id}/{file}</c>) and its description; null if none.</summary>
+    public static async Task<(string Path, string Alt)?> FirstPicturePathAsync(Db db, Guid blogId, string bodyMd, CancellationToken ct)
     {
         // Every picture of this blog's media in the post, in order; the first that is ready wins (one in the trash, or
         // still uploading, is passed over for the next).
@@ -37,18 +43,22 @@ public static partial class Social
             "SELECT id, filename FROM media WHERE blog_id = @blogId AND id = ANY (@ids) AND status = 'ready'", new { blogId, ids }), ct)).ToHashSet();
         foreach (var (match, alt) in pictures)
             if (ready.Contains((Guid.Parse(match.Groups[1].Value), match.Groups[2].Value)))
-                return new ShareImage(new Uri(new Uri(blogUrl), match.Value).AbsoluteUri, alt, null, null);
+                return (match.Value, alt);
         return null;
     }
 
     /// <summary>
-    /// The picture a post's shared link shows: its own first picture, else its link card drawn in
-    /// <paramref name="cardTheme"/>. The one rule for the post page's head and for announcements.
+    /// The picture a post's shared link shows: with <paramref name="shareImage"/> <c>auto</c>, its own first picture,
+    /// else its link card drawn in <paramref name="cardTheme"/>; with <c>card</c>, always the card. The one rule for the
+    /// post page's head and for announcements.
     /// </summary>
     public static async Task<ShareImage> PostImageAsync(Db db, Guid blogId, string blogTitle, string cardTheme, string blogUrl, string slug,
-        string title, string bodyMd, DateTime publishedAt, CancellationToken ct) =>
-        await FirstPictureAsync(db, blogId, bodyMd, blogUrl, ct)
+        string title, string bodyMd, DateTime publishedAt, string shareImage, CancellationToken ct) =>
+        (shareImage == Posts.PostService.ShareCard ? null : await FirstPictureAsync(db, blogId, bodyMd, blogUrl, ct))
         ?? PostCard(blogUrl, cardTheme, slug, PostCardText(blogTitle, blogUrl, title, publishedAt));
+
+    /// <summary>Cards are drawn in the blog's own theme (an unknown one draws as the default), never a reader's preview of another.</summary>
+    public static string CardTheme(Theme theme, string blogTheme) => theme.Exists(blogTheme) ? blogTheme : Theme.Default;
 
     public static Cards.CardText PostCardText(string blogTitle, string blogUrl, string title, DateTime publishedAt) =>
         new(blogTitle, title, Day(publishedAt), Host(blogUrl));

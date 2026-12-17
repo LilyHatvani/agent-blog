@@ -11,8 +11,14 @@ public sealed record CardText(string Blog, string Title, string Line, string Hos
     /// <summary>A short fingerprint of everything drawn, in the card's address, so a changed title is a new address and
     /// every platform that cached the old picture fetches the new one. Drawing goes up when a theme's card is drawn
     /// differently (v2: Midnight got its own card; until then it drew as Paper under the same address).</summary>
-    public string Version(string theme) => Convert.ToHexStringLower(SHA256.HashData(
-        Encoding.UTF8.GetBytes($"{Drawing}\n{theme}\n{Blog}\n{Title}\n{Line}\n{Host}")))[..12];
+    public string Version(string theme) => Key(theme)[..12];
+
+    /// <summary>
+    /// The whole fingerprint, the render cache's key. Not the address's 12 characters: the app's card download draws
+    /// any member's draft text into the same cache, and a 48-bit key could be matched on purpose to a live post's card.
+    /// </summary>
+    public string Key(string theme) => Convert.ToHexStringLower(SHA256.HashData(
+        Encoding.UTF8.GetBytes($"{Drawing}\n{theme}\n{Blog}\n{Title}\n{Line}\n{Host}")));
 
     private const string Drawing = "v2";
 }
@@ -67,7 +73,7 @@ public sealed class LinkCards : IDisposable
     /// <summary>The PNG for <paramref name="text"/> in <paramref name="theme"/> (an unknown theme draws as Paper).</summary>
     public byte[] Render(string theme, CardText text)
     {
-        var key = text.Version(theme);
+        var key = text.Key(theme);
         lock (_gate)
             if (_cache.TryGetValue(key, out var hit)) return hit;
 

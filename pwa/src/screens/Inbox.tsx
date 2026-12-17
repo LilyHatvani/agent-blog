@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'preact/hooks';
-import { api, type AnnounceScreen, statusName, toDate, when, type Decision, type PostSummary, type Request, type TermRef, type BlogRequest } from '../api';
+import { api, ApiError, type AnnounceScreen, statusName, toDate, when, type Decision, type PostSummary, type Request, type ShareImage, type TermRef, type BlogRequest } from '../api';
 import { Diff } from '../components/Diff';
 import { Editor, type Draft } from '../components/Editor';
 import { CheckSummary } from '../components/Check';
 import { Empty, Notice, Preview, StatusPill, useAction } from '../components/ui';
+import { Icon } from '../components/Icon';
+
+const shareWords: Record<ShareImage, string> = { auto: "the post's first picture", card: 'the generated card' };
 
 const asks: Record<Request['action'], string> = {
   edit: 'wants to change',
@@ -19,22 +22,35 @@ export function Inbox({ blog, onCount }: { blog: string; onCount: (n: number) =>
   const [requests, setRequests] = useState<Request[] | null>(null);
   const [review, setReview] = useState<PostSummary[]>([]);
   const [announce, setAnnounce] = useState<AnnounceScreen['attention']>([]);
+  const [unread, setUnread] = useState(0);
+  // Whether the announcements have been read from the server at least once on this screen.
+  const [known, setKnown] = useState(false);
   const [ahead, setAhead] = useState<AnnounceScreen['ahead']>([]);
   const [others, setOthers] = useState<BlogRequest[]>([]);
   const [load, setLoad] = useState<string | null>(null);
 
+  // A failed announcements call is not "none": a 404 is the server's answer (not the owner here: nothing to show), any
+  // other failure (offline, a 5xx) keeps what the Inbox showed and its count, and before anything was shown leaves the
+  // app's count as it was rather than dropping it.
   const refresh = () =>
-    Promise.all([api.requests(), api.posts(blog, 'review'), api.announce(blog).catch(() => null),
+    Promise.all([api.requests(), api.posts(blog, 'review'),
+      api.announce(blog).catch((e) => (e instanceof ApiError && e.status === 404 ? 'none' as const : null)),
       api.blogRequests().catch(() => [] as BlogRequest[])])
       .then(([r, p, a, b]) => {
         const mine = r.filter((q) => q.blog === blog);
         const blogs = b.filter((q) => q.blog === blog);
         setRequests(mine);
         setReview(p);
-        setAnnounce(a?.attention ?? []);
-        setAhead(a?.ahead ?? []);
+        const now = a === 'none' ? { attention: [], unread: 0, ahead: [] } : a;
+        if (now) {
+          setAnnounce(now.attention);
+          setUnread(now.unread);
+          setAhead(now.ahead);
+          setKnown(true);
+        }
         setOthers(blogs);
-        onCount(mine.length + (a?.attention.length ?? 0) + (a?.ahead.length ?? 0) + blogs.length);
+        // Announcements count while unread (the server's count); read ones stay listed until they're settled.
+        if (now || known) onCount(mine.length + (now ? now.unread : unread) + (now ? now.ahead.length : ahead.length) + blogs.length);
       })
       .catch((e) => setLoad(e.message));
 
@@ -53,15 +69,19 @@ export function Inbox({ blog, onCount }: { blog: string; onCount: (n: number) =>
       {requests.map((q) => <RequestCard key={q.id} q={q} onDone={refresh} />)}
       {others.length > 0 && <h2>The blog</h2>}
       {others.map((q) => <BlogRequestCard key={q.id} q={q} onDone={refresh} />)}
-      {(announce.length > 0 || ahead.length > 0) && <h2>Announcements</h2>}
-      {announce.map((w) => (
-        <a class="card link" href={`#/posts/${w.post}`} key={w.id}>
-          <div class="card-head"><strong>{w.post_title ?? 'A post'}</strong><span class="quiet small">{w.account_label}</span></div>
-          <span class={w.state === 'waiting' ? 'quiet small' : 'small danger-text'}>{w.state === 'waiting'
-            ? (w.why_waiting === 'manual' ? 'For Patreon: copy it there, then It\'s there.' : w.why_waiting === 'agent_text' ? 'An agent wrote what to say: read it, then Announce.' : w.why_waiting === 'changed_after_approval' ? 'An agent changed the post after you approved it: read it, then Announce.' : 'An agent published it: read what will be posted, then Announce.')
-            : w.state === 'unconfirmed' ? "May not have gone out: look, then Send again or It's there." : `Failed: ${w.error ?? ''}`}</span>
-        </a>
-      ))}
+      {(announce.length > 0 || ahead.length > 0) && (
+        <div class="heading-row">
+          <h2>Announcements</h2>
+          {announce.length > 0 && <MarkAllRead blog={blog} shown={announce.filter((w) => !w.read)} onDone={refresh} />}
+        </div>
+      )}
+      {announce.filter((w) => !w.read).map((w) => <AnnouncementCard key={w.id} blog={blog} w={w} onDone={refresh} />)}
+      {announce.some((w) => w.read) && (
+        <details class="read-group">
+          <summary class="quiet small">Read ({announce.filter((w) => w.read).length}): still waiting, not counted</summary>
+          {announce.filter((w) => w.read).map((w) => <AnnouncementCard key={w.id} blog={blog} w={w} onDone={refresh} />)}
+        </details>
+      )}
       {ahead.map((x) => (
         <a class="card link" href={`#/posts/${x.post}`} key={`ahead-${x.post}`}>
           <div class="card-head"><strong>{x.post_title}</strong><span class="quiet small">goes live {when(x.publish_at)}</span></div>
@@ -76,6 +96,62 @@ export function Inbox({ blog, onCount }: { blog: string; onCount: (n: number) =>
         </a>
       ))}
     </>
+  );
+}
+
+type Waiting = AnnounceScreen['attention'][number];
+
+/**
+ * Mark all read: the unread announcements the Inbox shows, as they were when it read them (one that changed since stays
+ * unread). Disabled, saying why, when none is unread.
+ */
+function MarkAllRead({ blog, shown, onDone }: { blog: string; shown: Waiting[]; onDone: () => void }) {
+  const { busy, error, run } = useAction();
+  return (
+    <span class="row">
+      <button class="ghost small" disabled={busy || shown.length === 0} title={shown.length === 0 ? 'Every announcement here is read.' : undefined}
+        onClick={() => run(() => api.markAnnouncementsRead(blog, shown)).then((ok) => { if (ok) onDone(); })}>
+        <Icon name="check" /> Mark all read
+      </button>
+      {error && <span class="small danger-text" role="alert">{error}</span>}
+    </span>
+  );
+}
+
+/**
+ * One announcement that needs the owner, with its way out right here (docs/specs/announce.md § In the Inbox): Mark read
+ * keeps it listed but uncounted; Don't announce (waiting, failed) or It's there (Patreon, unconfirmed) settles it.
+ */
+function AnnouncementCard({ blog, w, onDone }: { blog: string; w: Waiting; onDone: () => void }) {
+  const { busy, error, run } = useAction();
+  const patreon = w.why_waiting === 'manual';
+  const act = (action: 'done' | 'cancel') => run(() => api.announcementAction(w.post, w.account, action)).then((ok) => { if (ok) onDone(); });
+  return (
+    <article class={w.read ? 'card announcement-item read' : 'card announcement-item'}>
+      <div class="card-head">
+        <a href={`#/posts/${w.post}`}><strong>{w.post_title ?? 'A post'}</strong></a>
+        <span class="quiet small">{w.account_label}</span>
+      </div>
+      <span class={w.state === 'waiting' ? 'quiet small' : 'small danger-text'}>{w.state === 'waiting'
+        ? (patreon ? 'For Patreon: copy it there, then It\'s there.' : w.why_waiting === 'agent_text' ? 'An agent wrote what to say: read it, then Announce.' : w.why_waiting === 'changed_after_approval' ? 'An agent changed the post after you approved it: read it, then Announce.' : 'An agent published it: read what will be posted, then Announce.')
+        : w.state === 'unconfirmed' ? "May not have gone out: look, then Send again or It's there." : `Failed: ${w.error ?? ''}`}</span>
+      <div class="row wrap">
+        <a class="button ghost small" href={`#/posts/${w.post}`}>Open</a>
+        {(patreon || w.state === 'unconfirmed') && (
+          <button class="ghost small" disabled={busy || (patreon && !w.post_live)}
+            title={patreon && !w.post_live ? "The post isn't live now: publish it again first." : undefined}
+            onClick={() => act('done')}><Icon name="check" /> It's there</button>
+        )}
+        {w.state !== 'unconfirmed' && (
+          <button class="ghost small" disabled={busy} onClick={() => act('cancel')}><Icon name="x" /> Don't announce</button>
+        )}
+        <button class="ghost small" disabled={busy || w.read} title={w.read ? 'Read: it turns unread again when it or its post changes.' : undefined}
+          onClick={() => run(() => api.markAnnouncementsRead(blog, [w])).then((ok) => { if (ok) onDone(); })}>
+          {w.read ? 'Read' : 'Mark read'}
+        </button>
+      </div>
+      {error && <Notice kind="error">{error}</Notice>}
+    </article>
   );
 }
 
@@ -127,6 +203,9 @@ function RequestCard({ q, onDone }: { q: Request; onDone: () => void }) {
           )}
           {q.current && q.proposal.excerpt !== q.current.excerpt && (
             <p class="small">Summary: <del>{q.current.excerpt || '(none)'}</del> → <ins>{q.proposal.excerpt || '(none)'}</ins></p>
+          )}
+          {q.current?.share_image && q.proposal.share_image && q.proposal.share_image !== q.current.share_image && (
+            <p class="small">Link preview: <del>{shareWords[q.current.share_image]}</del> → <ins>{shareWords[q.proposal.share_image]}</ins></p>
           )}
           {q.current && q.proposal.terms && <TermChange before={q.current.terms} after={q.proposal.terms} suggested={q.proposal.suggested ?? []} />}
           {q.current && <Diff before={q.current.body_md} after={q.proposal.body_md ?? ''} />}

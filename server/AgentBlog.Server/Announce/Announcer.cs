@@ -33,6 +33,8 @@ public sealed class AnnouncementRow
     public DateTime? ApprovedAt { get; set; }
     /// <summary>An agent revised the post after that approval, so it no longer holds.</summary>
     public bool ApprovalVoid { get; set; }
+    /// <summary>The owner marked it read in the Inbox, and it hasn't changed since (docs/specs/announce.md § In the Inbox).</summary>
+    public bool Read { get; set; }
 }
 
 /// <summary>What a post and its blog are when an announcement is built, read fresh each time. A class: Dapper can't pass a <c>text[]</c> to a constructor.</summary>
@@ -45,6 +47,9 @@ public sealed class PostFacts
     public string Title { get; set; } = "";
     public string Excerpt { get; set; } = "";
     public string BodyMd { get; set; } = "";
+
+    /// <summary>The picture its shared link shows (docs/specs/social.md): <c>auto</c> or <c>card</c>.</summary>
+    public string ShareImage { get; set; } = Posts.PostService.ShareAuto;
     public DateTime? PublishedAt { get; set; }
     public string BlogSlug { get; set; } = "";
     public string BlogTitle { get; set; } = "";
@@ -92,7 +97,8 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
         SELECT a.id, a.blog_id, a.post_id, a.account_id, CASE WHEN {EmptyDraft("a")} THEN 'none' ELSE a.state END AS state, a.why_waiting, a.text, a.text_by,
                CASE WHEN a.text_by IS NULL THEN NULL ELSE actor_label(a.text_by) END AS text_by_label, a.due_at, a.attempts,
                a.resend_unconfirmed, a.remote_url, a.error, a.notes, a.created_at, a.updated_at, a.sent_at,
-               a.approved_at, (a.approved_at IS NOT NULL AND {ApprovalVoided("a")}) AS approval_void
+               a.approved_at, (a.approved_at IS NOT NULL AND {ApprovalVoided("a")}) AS approval_void,
+               {ReadSql("a")} AS read
         FROM announcement a
         """;
 
@@ -216,7 +222,7 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
     // ------------------------------------------------------------------------------------------------ what it says
 
     public Task<PostFacts?> PostAsync(Guid blogId, Guid postId, CancellationToken ct) => db.ReadAsync(tx => tx.One<PostFacts>("""
-        SELECT p.id, p.blog_id, p.slug, p.status, r.title, r.excerpt, r.body_md, p.published_at, b.slug AS blog_slug, b.title AS blog_title,
+        SELECT p.id, p.blog_id, p.slug, p.status, r.title, r.excerpt, r.body_md, r.share_image, p.published_at, b.slug AS blog_slug, b.title AS blog_title,
                coalesce(b.settings->>'theme', '') AS theme, b.hidden_at IS NOT NULL AS hidden,
                ARRAY(SELECT t.name FROM term t WHERE t.id = ANY (r.term_ids) AND t.kind = 'tag' ORDER BY lower(t.name)) AS tags,
                p.scheduled_by, p.publish_at, r.id AS revision_id, r.number AS revision_number
@@ -240,8 +246,8 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
         LinkCard? card = null;
         if (link is not null && urls.UrlOf(p.BlogSlug) is { } blogUrl)
         {
-            var image = await Social.PostImageAsync(db, p.BlogId, p.BlogTitle, theme.Exists(p.Theme) ? p.Theme : Theme.Default, blogUrl, p.Slug,
-                p.Title, p.BodyMd, published, ct);
+            var image = await Social.PostImageAsync(db, p.BlogId, p.BlogTitle, Social.CardTheme(theme, p.Theme), blogUrl, p.Slug,
+                p.Title, p.BodyMd, published, p.ShareImage, ct);
             card = new LinkCard
             {
                 Title = p.Title,
@@ -519,8 +525,56 @@ public sealed class Announcer(Db db, SocialAccounts accounts, SearchPing urls, T
 
     public Task<IReadOnlyList<AnnouncementRow>> WaitingAsync(Guid blogId, CancellationToken ct) => db.ReadAsync(async tx =>
         (IReadOnlyList<AnnouncementRow>)[.. await tx.Query<AnnouncementRow>(
-            $"{SelectRow} WHERE a.blog_id = @blogId AND a.state IN ('waiting', 'unconfirmed', 'failed') ORDER BY a.updated_at DESC LIMIT 50",
+            $"{SelectRow} WHERE a.blog_id = @blogId AND a.state IN {NeedsOwner} ORDER BY {ReadSql("a")}, a.updated_at DESC LIMIT 50",
             new { blogId })], ct);
+
+    /// <summary>The states that need the owner: the Inbox's announcements.</summary>
+    private const string NeedsOwner = "('waiting', 'unconfirmed', 'failed')";
+
+    /// <summary>
+    /// Read: marked read, and nothing changed since: the row is at the version the owner saw (a failure, new words,
+    /// waiting again change it) and the post at the revision it was then (the words it would post come from the post).
+    /// </summary>
+    private static string ReadSql(string a) => $"""
+        coalesce({a}.read_seen_at = {a}.updated_at
+                 AND {a}.read_revision = (SELECT rp.current_revision_id FROM post rp WHERE rp.id = {a}.post_id), false)
+        """;
+
+    /// <summary>How many announcements need the owner and aren't read: the Inbox's count, every one (the list stops at 50).</summary>
+    public Task<int> UnreadAsync(Guid blogId, CancellationToken ct) => db.ReadAsync(tx => tx.One<int>(
+        $"SELECT count(*)::int FROM announcement a WHERE a.blog_id = @blogId AND a.state IN {NeedsOwner} AND NOT {ReadSql("a")}", new { blogId }), ct);
+
+    /// <summary>What the owner saw of one announcement in the Inbox: its version (updated_at) and its post's revision.</summary>
+    public sealed record Seen(Guid Id, DateTime UpdatedAt, Guid Revision);
+
+    /// <summary>
+    /// The owner marks announcements in the Inbox read, each only if it is still exactly as they saw it (the row's
+    /// updated_at and the post's revision the Inbox showed): one that changed since, even by a write that read its clock
+    /// before the owner looked and landed after, stays unread, so nothing is marked read unseen. Only this blog's, only
+    /// ones that need the owner, only ones not read already. One event for the lot. Returns the ids it marked.
+    /// </summary>
+    public Task<int> MarkReadAsync(Actor owner, IReadOnlyList<Seen> seen, CancellationToken ct) => db.WriteAsync(async tx =>
+    {
+        if (!owner.IsOwner || seen.Count == 0) return 0;
+        var now = clock.GetUtcNow();
+        var marked = (await tx.Query<Guid>($"""
+            UPDATE announcement a SET read_at = @now, read_by = @Value, read_seen_at = a.updated_at, read_revision = p.current_revision_id
+            FROM post p, unnest(@ids::uuid[], @versions::timestamptz[], @revisions::uuid[]) AS m(id, version, revision)
+            WHERE a.id = m.id AND p.id = a.post_id AND a.blog_id = @BlogId AND a.state IN {NeedsOwner} AND NOT {ReadSql("a")}
+              AND a.updated_at = m.version AND p.current_revision_id = m.revision
+            RETURNING a.id
+            """, new
+        {
+            owner.BlogId, owner.Value, now,
+            ids = seen.Select(x => x.Id).ToArray(),
+            versions = seen.Select(x => DateTime.SpecifyKind(x.UpdatedAt, DateTimeKind.Utc)).ToArray(),
+            revisions = seen.Select(x => x.Revision).ToArray(),
+        })).ToArray();
+        if (marked.Length > 0)
+            await tx.Event(new EventRow(owner.BlogId, "blog", owner.BlogId, "announcements_read", owner.Value,
+                new { announcements = marked }), now);
+        return marked.Length;
+    }, ct);
 
     // ------------------------------------------------------------------------------------------------ the owner's and the agent's hands
 

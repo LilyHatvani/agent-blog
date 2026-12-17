@@ -28,7 +28,7 @@ public sealed record Actor(Guid BlogId, string Value, string? Level, Guid? Conne
 }
 
 public sealed record PostView(Guid Id, string Slug, string Status, Guid RevisionId, int RevisionNumber, string Title, string Excerpt,
-    string? BodyMd, DateTime? PublishAt, DateTime? PublishedAt, DateTime UpdatedAt, string TermsJson, string SuggestedJson)
+    string? BodyMd, DateTime? PublishAt, DateTime? PublishedAt, DateTime UpdatedAt, string TermsJson, string SuggestedJson, string ShareImage)
 {
     public List<TermRef> Terms => Taxonomy.Parse(TermsJson);
     public List<TermSuggestion> Suggested => Taxonomy.ParseSuggested(SuggestedJson);
@@ -47,7 +47,7 @@ public sealed record RevisionContentView(Guid Id, int Number, string Title, stri
 public sealed record RequestView(Guid Id, Guid BlogId, Guid PostId, string PostTitle, string Action, Guid PinnedRevisionId,
     string State, string ConnectionLabel, DateTime CreatedAt, DateTime? DecidedAt, string Payload, Guid CurrentRevisionId,
     string CurrentBodyMd, string CurrentExcerpt, string CurrentTermsJson, string ProposedTermsJson, string CurrentStatus, string? DecisionNote,
-    bool DecidedByOwner, string? DecidedByName, string AgentPerson, bool AgentPersonIsOwner);
+    bool DecidedByOwner, string? DecidedByName, string AgentPerson, bool AgentPersonIsOwner, string CurrentShareImage);
 
 /// <summary>What a call came to: done, waiting for the owner (an approval request), or refused with a reason.</summary>
 public sealed record PostOutcome(string Kind, PostView? Post = null, RequestView? Request = null, string? Code = null,
@@ -71,6 +71,14 @@ public sealed partial class PostService(Db db, TimeProvider clock)
     public const int MaxTitle = 300;
     public const int MaxBody = 500_000;
     public const int MaxExcerpt = 1000;
+
+    /// <summary>The picture a post's shared link shows (docs/specs/social.md): its first own picture, else its card.</summary>
+    public const string ShareAuto = "auto";
+
+    /// <summary>Always the post's link card, even when it has pictures of its own.</summary>
+    public const string ShareCard = "card";
+
+    public static bool IsShareImage(string? value) => value is ShareAuto or ShareCard;
 
     /// <summary>The lowest level that runs an action at once (decision 0001). Below it, the action waits for the owner.</summary>
     public static string LevelFor(string action, string status) => action switch
@@ -319,7 +327,8 @@ public sealed partial class PostService(Db db, TimeProvider clock)
             var now = clock.GetUtcNow();
             var maker = Actor.Person(blogId, authorAccountId, Roles.Editor);
             var (termIds, dropped) = await ImportedTermsAsync(tx, maker, categories, tags, now);
-            var content = new RevisionContent(title, bodyMd, excerpt, termIds, "[]");
+            var current = (await tx.One<RevisionContent>($"{SelectContent} WHERE id = @RevisionId", post))!;
+            var content = new RevisionContent(title, bodyMd, excerpt, termIds, "[]", current.ShareImage);
             await SaveRevisionAsync(tx, blogId, id, content, Actors.Account(authorAccountId), now, "post_import_updated",
                 new { source, source_updated_at = sourceUpdatedAt });
             var newRevision = await tx.One<Guid>("SELECT current_revision_id FROM post WHERE id = @id", new { id });
@@ -373,10 +382,15 @@ public sealed partial class PostService(Db db, TimeProvider clock)
         }
     }
 
-    /// <summary>A new revision. Any of title, body, excerpt; the others carry over. <paramref name="baseRevision"/> is required.</summary>
+    /// <summary>
+    /// A new revision. Any of title, body, excerpt, terms and the shared-picture choice (<paramref name="shareImage"/>,
+    /// <see cref="ShareAuto"/> or <see cref="ShareCard"/>); the others carry over. <paramref name="baseRevision"/> is required.
+    /// </summary>
     public Task<PostOutcome> EditAsync(Actor actor, string idOrSlug, Guid baseRevision, string? title, string? bodyMd, string? excerpt, CancellationToken ct,
-        IReadOnlyList<string>? categories = null, IReadOnlyList<string>? tags = null) =>
-        db.WriteAsync(async tx =>
+        IReadOnlyList<string>? categories = null, IReadOnlyList<string>? tags = null, string? shareImage = null) =>
+        shareImage is not null && !IsShareImage(shareImage)
+        ? Task.FromResult(PostOutcome.Fail("invalid_argument", $"share_image is \"{ShareAuto}\" (the post's first picture, else its card) or \"{ShareCard}\" (always its card)."))
+        : db.WriteAsync(async tx =>
         {
             if (await LockAsync(tx, actor.BlogId, idOrSlug) is not { } post) return NotFound();
             if (post.RevisionId != baseRevision) return Stale(post);
@@ -384,7 +398,8 @@ public sealed partial class PostService(Db db, TimeProvider clock)
             var current = (await tx.One<RevisionContent>($"{SelectContent} WHERE id = @RevisionId", post))!;
             var terms = await TermsForAsync(tx, actor, current.TermIds, current.Suggested, categories, tags, clock.GetUtcNow());
             if (terms.Error is { } termError) return termError;
-            var next = new RevisionContent(title ?? current.Title, bodyMd ?? current.BodyMd, excerpt ?? current.Excerpt, terms.Ids, terms.Suggested);
+            var next = new RevisionContent(title ?? current.Title, bodyMd ?? current.BodyMd, excerpt ?? current.Excerpt, terms.Ids, terms.Suggested,
+                shareImage ?? current.ShareImage);
             if (Invalid(next.Title, next.BodyMd, next.Excerpt, newTitle: next.Title != current.Title) is { } bad) return bad;
 
             if (await WriterOwnsAsync(tx, actor, post.Id) is { } notTheirs) return notTheirs;
@@ -394,7 +409,7 @@ public sealed partial class PostService(Db db, TimeProvider clock)
                 return await RequestAsync(tx, actor, post, "edit", new
                 {
                     title = next.Title, body_md = next.BodyMd, excerpt = next.Excerpt, term_ids = next.TermIds,
-                    suggested_terms = Taxonomy.ParseSuggested(next.Suggested),
+                    suggested_terms = Taxonomy.ParseSuggested(next.Suggested), share_image = next.ShareImage,
                 }, needed);
             await SaveRevisionAsync(tx, actor.BlogId, post.Id, next, actor.Value, clock.GetUtcNow(), "revision_saved");
             return PostOutcome.Ok((await FindAsync(tx, actor.BlogId, post.Id.ToString(), withBody: true))!);
@@ -535,7 +550,10 @@ public sealed partial class PostService(Db db, TimeProvider clock)
                 var content = new RevisionContent(payload.GetProperty("title").GetString()!, payload.GetProperty("body_md").GetString()!,
                     payload.GetProperty("excerpt").GetString()!,
                     payload.TryGetProperty("term_ids", out var ids) ? [.. ids.EnumerateArray().Select(i => i.GetGuid())] : was.TermIds,
-                    payload.TryGetProperty("suggested_terms", out var sug) ? sug.GetRawText() : was.Suggested);
+                    payload.TryGetProperty("suggested_terms", out var sug) ? sug.GetRawText() : was.Suggested,
+                    // A request made before the choice existed carries none: the post keeps its own.
+                    payload.TryGetProperty("share_image", out var share) && share.ValueKind == System.Text.Json.JsonValueKind.String
+                        && IsShareImage(share.GetString()) ? share.GetString()! : was.ShareImage);
                 await SaveRevisionAsync(tx, q.BlogId, post.Id, content, Actors.Connection(q.ConnectionId), now, "revision_saved",
                     new { approved_by = owner });
                 // Approve with edits: the owner's changes are their own revision on top, so each author keeps their words.
@@ -670,11 +688,11 @@ public sealed partial class PostService(Db db, TimeProvider clock)
     {
         var revisionId = Guid.CreateVersion7();
         var number = await tx.One<int>("""
-            INSERT INTO post_revision (id, blog_id, post_id, number, title, body_md, excerpt, term_ids, suggested_terms, actor, created_at)
-            SELECT @revisionId, @blogId, @postId, coalesce(max(number), 0) + 1, @Title, @BodyMd, @Excerpt, @TermIds, @Suggested::jsonb, @actor, @now
+            INSERT INTO post_revision (id, blog_id, post_id, number, title, body_md, excerpt, term_ids, suggested_terms, share_image, actor, created_at)
+            SELECT @revisionId, @blogId, @postId, coalesce(max(number), 0) + 1, @Title, @BodyMd, @Excerpt, @TermIds, @Suggested::jsonb, @ShareImage, @actor, @now
             FROM post_revision WHERE post_id = @postId
             RETURNING number
-            """, new { revisionId, blogId, postId, c.Title, c.BodyMd, c.Excerpt, c.TermIds, c.Suggested, actor, now });
+            """, new { revisionId, blogId, postId, c.Title, c.BodyMd, c.Excerpt, c.TermIds, c.Suggested, c.ShareImage, actor, now });
         await tx.Exec("UPDATE post SET current_revision_id = @revisionId, updated_at = @now WHERE id = @postId", new { revisionId, postId, now });
         await tx.Event(new EventRow(blogId, "post", postId, kind, actor, new { revision = number, extra }), now);
     }
@@ -711,7 +729,8 @@ public sealed partial class PostService(Db db, TimeProvider clock)
                p.status AS current_status, q.decision_note,
                -- Who decided (the owner's words are instruction to an agent; an editor's are not) and whose agent asked.
                coalesce(q.decided_by = o.account_id, false) AS decided_by_owner, da.display_name AS decided_by_name,
-               pa.display_name AS agent_person, c.created_by = o.account_id AS agent_person_is_owner
+               pa.display_name AS agent_person, c.created_by = o.account_id AS agent_person_is_owner,
+               r.share_image AS current_share_image
         FROM approval_request q
         JOIN post p ON p.id = q.post_id
         JOIN post_revision r ON r.id = p.current_revision_id
@@ -724,7 +743,7 @@ public sealed partial class PostService(Db db, TimeProvider clock)
     private static string SelectView(bool withBody) => $"""
         SELECT p.id, p.slug, p.status, r.id AS revision_id, r.number AS revision_number, r.title, r.excerpt,
                {(withBody ? "r.body_md" : "NULL::text AS body_md")}, p.publish_at, p.published_at, p.updated_at,
-               {TermsOf("r.term_ids")} AS terms_json, r.suggested_terms::text AS suggested_json
+               {TermsOf("r.term_ids")} AS terms_json, r.suggested_terms::text AS suggested_json, r.share_image
         FROM post p JOIN post_revision r ON r.id = p.current_revision_id
         """;
 
@@ -735,7 +754,7 @@ public sealed partial class PostService(Db db, TimeProvider clock)
          FROM term t WHERE t.id = ANY({ids}))::text
         """;
 
-    private const string SelectContent = "SELECT title, body_md, excerpt, term_ids, suggested_terms::text AS suggested FROM post_revision";
+    private const string SelectContent = "SELECT title, body_md, excerpt, term_ids, suggested_terms::text AS suggested, share_image FROM post_revision";
 
     /// <summary>
     /// The terms the next revision carries: unchanged when neither list is given; otherwise each given kind is replaced
@@ -841,10 +860,10 @@ public sealed partial class PostService(Db db, TimeProvider clock)
     [GeneratedRegex("[^a-z0-9]+")]
     private static partial Regex NonSlug();
 
-    private sealed record RevisionContent(string Title, string BodyMd, string Excerpt, Guid[] TermIds, string Suggested)
+    private sealed record RevisionContent(string Title, string BodyMd, string Excerpt, Guid[] TermIds, string Suggested, string ShareImage = ShareAuto)
     {
         /// <summary>For Dapper: it reports a uuid[] column as System.Array, which no constructor matches, so it fills properties.</summary>
-        public RevisionContent() : this("", "", "", [], "[]") { }
+        public RevisionContent() : this("", "", "", [], "[]", ShareAuto) { }
     }
 
     internal sealed record PostRow(Guid Id, string Status, Guid RevisionId, int RevisionNumber);

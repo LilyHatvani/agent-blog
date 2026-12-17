@@ -11,7 +11,7 @@ session and otherwise goes to sign-in and back. Setup and sign-in stay server-re
 | Screen | For |
 | --- | --- |
 | **Inbox** | agents' requests (Approve, **Edit before approving**, **Ask for changes** with a note, Decline with an optional reason), each saying who asks what of which post. An edit shows **what changes**: title and summary before → after, and a line diff of the body with context, then the whole new version on demand. A request whose post moved on says so and can't be approved. Below: drafts submitted for review. The tab carries a count. |
-| **Posts** | the blog's posts by status, then one post: **Edit** (Markdown with a preview, saved as the owner's revision), its categories and tags, the terms an agent suggested with Add and Dismiss, a preview in the readers' HTML, what can be done now (publish, schedule, back to draft, trash with a confirmation, restore), and its revisions with who made each; any revision opens and can be put back as a new one. |
+| **Posts** | the blog's posts by status, then one post: **Edit** (Markdown with a preview, saved as the owner's revision), its categories and tags, the terms an agent suggested with Add and Dismiss, **Link preview** (the picture a shared link shows, "Use the generated card" saved at once as a revision, and **Download** of the card as a PNG), a preview in the readers' HTML, what can be done now (publish, schedule, back to draft, trash with a confirmation, restore), and its revisions with who made each; any revision opens and can be put back as a new one. |
 | **Media** (from Posts) | the blog's pictures with who added each and the Markdown to copy; trash with a confirmation, restore from the Trash filter. Says so when the server has no bucket. |
 | **Agents** | the MCP address to connect, **Tell your agents** (notes to every agent, retire one that no longer holds), and each connection's level as a three-way choice. **Full asks once, in plain words**, what it means and what stays undoable; Cancel changes nothing. Revoke with a confirmation. |
 | **History** | everything that happened on the blog, newest first, in words: who (the agent's label, the owner's name, System), what, and the post. |
@@ -29,7 +29,7 @@ session and otherwise goes to sign-in and back. Setup and sign-in stay server-re
 ## API it reads
 
 `/api/me`, `/api/blogs/{id}/posts`, `/api/posts/{id}` (with `html` and revisions with `by_label`),
-`/api/posts/{id}/revisions/{revision}`, `/api/requests` (with `proposal`, `current`, `still_applies`),
+`/api/posts/{id}/revisions/{revision}`, `/api/posts/{id}/card` (the post's card, a PNG download), `/api/requests` (with `proposal`, `current`, `still_applies`),
 `/api/blogs/{id}` (GET, PATCH), `/api/blogs/{id}/history`, `/api/blogs/{id}/media`, `/api/blogs/{id}/terms`, `/api/connections`, and the writes in posts.md, connections.md and auth.md.
 
 ## Verified (2026-11-22)

@@ -262,6 +262,41 @@ public sealed class BlogExportTests(BlogApp app)
         }
     }
 
+    [Fact]
+    public async Task An_export_from_before_the_share_picture_choice_imports_as_auto_and_a_card_choice_travels()
+    {
+        await using var src = await PostTests.World.StartAsync();
+        var blog = (await src.Owner.GetJsonAsync("/api/me")).Json!["blogs"]![0]!["id"]!.GetValue<string>();
+        var post = await src.DraftAsync("Carded", "Words.");
+        Assert.Equal(HttpStatusCode.OK, (await src.Owner.SendAsync(HttpMethod.Patch, $"/api/posts/{post["id"]}", csrf: true,
+            body: new { base_revision = post["revision"]!.GetValue<string>(), share_image = "card" })).Status);
+        var zip = await (await src.Owner.Http.GetAsync($"/api/blogs/{blog}/export")).Content.ReadAsByteArrayAsync();
+
+        // As exported: the choice travels.
+        await using (var dst = await PostTests.World.StartAsync())
+        {
+            var dstBlog = (await dst.Owner.GetJsonAsync("/api/me")).Json!["blogs"]![0]!["id"]!.GetValue<string>();
+            var imported = await ImportAsync(dst.Owner, dstBlog, zip);
+            Assert.True(imported.Status == HttpStatusCode.OK, imported.Json?.ToJsonString());
+            Assert.Equal("card", (await dst.Owner.GetJsonAsync($"/api/posts/{post["id"]}")).Json!["post"]!["share_image"]!.GetValue<string>());
+        }
+
+        // An older export (no share_image key) and a tampered value both land as auto, never failing the restore.
+        foreach (var edit in new Action<JsonObject>[]
+                 {
+                     r => r.Remove("share_image"), r => r["share_image"] = "banner", r => r["share_image"] = 5, r => r["share_image"] = true,
+                     r => r["share_image"] = new JsonObject(), r => r["share_image"] = new JsonArray(), r => r["share_image"] = null,
+                 })
+        {
+            await using var dst = await PostTests.World.StartAsync();
+            var dstBlog = (await dst.Owner.GetJsonAsync("/api/me")).Json!["blogs"]![0]!["id"]!.GetValue<string>();
+            var old = Tamper(zip, node => { foreach (var r in node["tables"]!["post_revision"]!.AsArray()) edit(r!.AsObject()); });
+            var imported = await ImportAsync(dst.Owner, dstBlog, old);
+            Assert.True(imported.Status == HttpStatusCode.OK, imported.Json?.ToJsonString());
+            Assert.Equal("auto", (await dst.Owner.GetJsonAsync($"/api/posts/{post["id"]}")).Json!["post"]!["share_image"]!.GetValue<string>());
+        }
+    }
+
     /// <summary>Rewrites an export's export.json (counts unchanged) and re-zips: the one place a tampered export is made.</summary>
     private static byte[] Tamper(byte[] zip, Action<JsonObject> edit)
     {

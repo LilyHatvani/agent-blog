@@ -39,6 +39,14 @@ public static class AnnounceApi
     public sealed record TestBody([property: JsonPropertyName("to")] string? To);
 
     /// <summary>What the owner's page showed when they approved: the post's revision and this account's words (null: the default).</summary>
+    /// <summary>Which announcements to mark read, each as the Inbox showed it.</summary>
+    public sealed record ReadBody([property: JsonPropertyName("seen")] SeenBody?[]? Seen);
+
+    public sealed record SeenBody(
+        [property: JsonPropertyName("id")] Guid? Id,
+        [property: JsonPropertyName("updated_at")] DateTimeOffset? UpdatedAt,
+        [property: JsonPropertyName("post_revision")] Guid? PostRevision);
+
     public sealed record ApproveBody([property: JsonPropertyName("revision")] Guid? Revision, [property: JsonPropertyName("text")] string? Text);
 
     public static void MapAnnounceApi(this WebApplication app)
@@ -51,6 +59,9 @@ public static class AnnounceApi
             var ct = ctx.RequestAborted;
             var list = await accounts.ListAsync(blogId, ct);
             var waiting = await announcer.WaitingAsync(blogId, ct);
+            var posts = (await db.ReadAsync(tx => tx.Query<(Guid Id, string Status, Guid Revision)>(
+                "SELECT id, status, current_revision_id FROM post WHERE id = ANY (@ids)",
+                new { ids = waiting.Select(w => w.PostId).Distinct().ToArray() }), ct)).ToDictionary(x => x.Id);
             var titles = await TitlesAsync(db, waiting.Select(w => w.PostId).Distinct().ToArray(), ct);
             var ahead = await announcer.AheadAsync(blogId, ct);
             return Results.Json(new
@@ -65,11 +76,31 @@ public static class AnnounceApi
                 {
                     id = w.Id, post = w.PostId, post_title = titles.GetValueOrDefault(w.PostId), account = w.AccountId,
                     account_label = list.FirstOrDefault(a => a.Id == w.AccountId)?.Label, state = w.State, why_waiting = w.WhyWaiting,
-                    error = w.Error, updated_at = w.UpdatedAt,
+                    error = w.Error, updated_at = w.UpdatedAt, read = w.Read,
+                    // It's there needs the post live; the Inbox says so instead of offering a refusal.
+                    post_live = posts.TryGetValue(w.PostId, out var p) && p.Status == "live",
+                    // What the owner sees: Mark read sends it back (with updated_at), so one that changed since stays unread.
+                    post_revision = posts.TryGetValue(w.PostId, out var q) ? q.Revision : (Guid?)null,
                 }),
+                // How many of them aren't read (every one, not only the 50 listed): the Inbox's count.
+                unread = await announcer.UnreadAsync(blogId, ct),
                 // Scheduled posts whose announcements would wait for the owner when they go live, unless approved now.
                 ahead = ahead.Select(x => new { post = x.PostId, post_title = x.Title, publish_at = x.PublishAt, accounts = x.Accounts }),
             });
+        });
+
+        // The owner marks announcements read in the Inbox: { "seen": [{ "id", "updated_at", "post_revision" }] }, each as the
+        // Inbox showed it (from GET …/announce); one that changed since stays unread.
+        api.MapPost("/blogs/{blogId:guid}/announce/read", async (HttpContext ctx, Guid blogId, ReadBody body, Announcer announcer, Db db) =>
+        {
+            if (!await OwnsAsync(db, ctx, blogId)) return NotFound();
+            if (body.Seen is not { Length: > 0 and <= 500 } seen
+                || seen.Any(x => x is not { Id: not null, UpdatedAt: not null, PostRevision: not null }))
+                return SignIn.Problem(400, "invalid_argument",
+                    "The body is { \"seen\": [{ \"id\", \"updated_at\", \"post_revision\" }] }: 1–500 announcements as the Inbox showed them.");
+            var marked = await announcer.MarkReadAsync(Owner(ctx, blogId),
+                [.. seen.Select(x => new Announcer.Seen(x!.Id!.Value, x.UpdatedAt!.Value.UtcDateTime, x.PostRevision!.Value))], ctx.RequestAborted);
+            return Results.Json(new { marked, unread = await announcer.UnreadAsync(blogId, ctx.RequestAborted) });
         });
 
         api.MapPut("/blogs/{blogId:guid}/announce", async (HttpContext ctx, Guid blogId, SettingsBody body, Announcer announcer, Db db) =>

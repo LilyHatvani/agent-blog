@@ -388,6 +388,98 @@ public sealed class AnnounceTests
     }
 
     [Fact]
+    public async Task The_inbox_marks_announcements_read_one_or_all_on_the_server_and_a_change_makes_one_new_again()
+    {
+        await using var a = await Announcing.StartAsync();
+        var patreon = await a.AddOkAsync(new { network = "patreon", url = "https://www.patreon.com/someone" });
+        var first = await a.OwnerPublishesAsync("First notes");
+        var second = await a.OwnerPublishesAsync("Second notes");
+        var third = await a.OwnerPublishesAsync("Third notes");
+        await a.PassAsync(minutes: 30);
+        async Task<JsonObject> InboxAsync() => (await a.W.Owner.GetJsonAsync($"/api/blogs/{a.Blog}/announce")).Json!;
+        JsonNode Row(JsonObject inbox, string post) => inbox["attention"]!.AsArray().Single(x => x!["post"]!.GetValue<string>() == post)!;
+        JsonNode[] Unread(JsonObject inbox) => [.. inbox["attention"]!.AsArray().Where(x => !x!["read"]!.GetValue<bool>()).Select(x => x!)];
+        // Each as the Inbox showed it: its version and its post's revision.
+        Task<JsonResult> MarkAsync(JsonNode[] shown) => a.W.Owner.PostJsonAsync($"/api/blogs/{a.Blog}/announce/read",
+            new { seen = shown.Select(w => new { id = w["id"]!.GetValue<string>(), updated_at = w["updated_at"]!.GetValue<string>(), post_revision = w["post_revision"]!.GetValue<string>() }).ToArray() },
+            csrf: true);
+
+        // One entry per new post, none read yet.
+        var inbox = await InboxAsync();
+        Assert.Equal(3, inbox["attention"]!.AsArray().Count);
+        Assert.Equal(3, inbox["unread"]!.GetValue<int>());
+
+        // Mark one read: it stays listed (still waiting), after the unread ones, and stops counting.
+        var marked = await MarkAsync([Row(inbox, second)]);
+        Assert.Equal(HttpStatusCode.OK, marked.Status);
+        Assert.Equal(1, marked.Json!["marked"]!.GetValue<int>());
+        inbox = await InboxAsync();
+        Assert.Equal(2, inbox["unread"]!.GetValue<int>());
+        Assert.True(Row(inbox, second)["read"]!.GetValue<bool>());
+        Assert.False(Row(inbox, first)["read"]!.GetValue<bool>());
+        Assert.Equal(second, inbox["attention"]!.AsArray().Last()!["post"]!.GetValue<string>());
+        Assert.Equal("waiting", Row(inbox, second)["state"]!.GetValue<string>());
+
+        // A second device (another session of the same owner) sees the same.
+        var phone = a.W.Host.Browser();
+        await phone.SignInAsync("discord", PostTests.Owner);
+        Assert.Equal(2, (await phone.GetJsonAsync($"/api/blogs/{a.Blog}/announce")).Json!["unread"]!.GetValue<int>());
+
+        // A stale view marks nothing unseen: the words of one change after the Inbox was read; Mark all read (what it
+        // showed) marks the other and leaves the changed one unread.
+        var seen = await InboxAsync();
+        await Task.Delay(20);
+        Assert.Equal(HttpStatusCode.OK, (await a.W.Owner.SendAsync(HttpMethod.Put, $"/api/posts/{third}/announcements/{patreon}", csrf: true,
+            body: new { text = "New words for Patreon https://blog.test/posts/third-notes" })).Status);
+        Assert.Equal(1, (await MarkAsync(Unread(seen))).Json!["marked"]!.GetValue<int>());
+        inbox = await InboxAsync();
+        Assert.Equal(1, inbox["unread"]!.GetValue<int>());
+        Assert.False(Row(inbox, third)["read"]!.GetValue<bool>());
+        // Read now, from a fresh view; one event per mark that marked something.
+        Assert.Equal(1, (await MarkAsync(Unread(inbox))).Json!["marked"]!.GetValue<int>());
+        Assert.Equal(0, (await InboxAsync())["unread"]!.GetValue<int>());
+        Assert.Equal(3, (await a.W.EventsAsync()).Count(e => e.Kind == "announcements_read"));
+        Assert.Equal(0, (await MarkAsync([Row(await InboxAsync(), third)])).Json!["marked"]!.GetValue<int>());
+        Assert.Equal(3, (await a.W.EventsAsync()).Count(e => e.Kind == "announcements_read"));
+
+        // Something changes on a read one: its words are rewritten (the row), or the post gets another's revision (the
+        // words it would post come from the post). Either makes it new again, the owner's own revision too.
+        Assert.Equal(HttpStatusCode.OK, (await a.W.Owner.SendAsync(HttpMethod.Put, $"/api/posts/{third}/announcements/{patreon}", csrf: true,
+            body: new { text = "Newer words https://blog.test/posts/third-notes" })).Status);
+        Assert.False(Row(await InboxAsync(), third)["read"]!.GetValue<bool>());
+        Assert.True(Row(await InboxAsync(), second)["read"]!.GetValue<bool>());
+        await a.W.SetLevelAsync("publish");
+        var read = await a.W.OkAsync("read_post", new { post = second });
+        await Task.Delay(20);
+        await a.W.OkAsync("edit_post", new { post = second, base_revision = read["revision"]!.GetValue<string>(), body_md = "The agent's new body." });
+        inbox = await InboxAsync();
+        Assert.False(Row(inbox, second)["read"]!.GetValue<bool>());
+        Assert.Equal(2, inbox["unread"]!.GetValue<int>());
+
+        // It's there on Patreon needs the post live: a post taken down says so on its row.
+        Assert.True(Row(inbox, first)["post_live"]!.GetValue<bool>());
+        Assert.Equal(HttpStatusCode.OK, (await a.W.OwnerPostAsync($"/api/posts/{first}/unpublish")).Status);
+        Assert.False(Row(await InboxAsync(), first)["post_live"]!.GetValue<bool>());
+
+        var seenThird = Row(await InboxAsync(), third);
+        // Dismissed (Don't announce) and It's there settle them: out of the Inbox, kept with their history.
+        Assert.Equal(HttpStatusCode.OK, (await a.ActAsync(third, patreon, "cancel")).Status);
+        Assert.Equal(HttpStatusCode.OK, (await a.ActAsync(second, patreon, "done")).Status);
+        inbox = await InboxAsync();
+        Assert.Equal(first, Assert.Single(inbox["attention"]!.AsArray())!["post"]!.GetValue<string>());
+        Assert.Equal("cancelled", (await a.AnnouncementAsync(third, patreon))["state"]!.GetValue<string>());
+
+        // Only the owner marks; an id that isn't waiting is passed over; a body without ids or as_of is refused.
+        Assert.Equal(HttpStatusCode.Unauthorized, (await a.W.Host.Browser().PostJsonAsync($"/api/blogs/{a.Blog}/announce/read", new { }, csrf: true)).Status);
+        Assert.Equal(HttpStatusCode.NotFound, (await a.W.Owner.PostJsonAsync($"/api/blogs/{Guid.NewGuid()}/announce/read",
+            new { seen = new[] { new { id = Guid.NewGuid(), updated_at = DateTimeOffset.UtcNow, post_revision = Guid.NewGuid() } } }, csrf: true)).Status);
+        Assert.Equal(0, (await MarkAsync([seenThird])).Json!["marked"]!.GetValue<int>());
+        Assert.Equal(HttpStatusCode.BadRequest, (await a.W.Owner.PostJsonAsync($"/api/blogs/{a.Blog}/announce/read", new { }, csrf: true)).Status);
+        Assert.Equal(HttpStatusCode.BadRequest, (await a.W.Owner.PostJsonAsync($"/api/blogs/{a.Blog}/announce/read",
+            new { seen = new[] { new { id = seenThird["id"]!.GetValue<string>() } } }, csrf: true)).Status);
+    }
+
+    [Fact]
     public async Task A_post_an_agent_published_on_its_own_waits_for_the_owners_tap()
     {
         await using var a = await Announcing.StartAsync();

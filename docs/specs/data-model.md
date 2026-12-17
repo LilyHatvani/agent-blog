@@ -38,6 +38,7 @@ Who did something is a text value, the same in every table and in events:
 | `media` | one picture | `pending` \| `ready` \| `expired` \| `trash`; type, size, SHA-256, filename, alt, `source_url`; the bytes are in the bucket under `blogs/{blog}/media/{id}` ([media.md](media.md)) |
 
 A revision carries its terms (`term_ids`, checked by a trigger to be its own blog's) and the names an agent suggested (`suggested_terms`).
+It also carries the post's shared-picture choice (`share_image`, `auto` | `card`, default `auto`; [social.md](social.md)).
 
 Coming in later slices: `theme`.
 

@@ -33,7 +33,11 @@ export interface PostSummary {
   updated_at: string;
   terms: TermRef[];
   suggested: { kind: TermKind; name: string }[];
+  /** The picture a shared link shows (docs/specs/social.md): auto (its first own picture, else its card) or card. */
+  share_image: ShareImage;
 }
+
+export type ShareImage = 'auto' | 'card';
 
 export type TermKind = 'category' | 'tag';
 export interface TermRef { kind: TermKind; slug: string; name: string }
@@ -65,7 +69,11 @@ export interface Can {
   role: Role; mine: boolean; edit: boolean; submit: boolean; publish: boolean; trash: boolean; restore_revision: boolean; decide_suggestions: boolean;
 }
 
-export interface PostDetail { post: PostSummary; body_md: string; html: string; revisions: Revision[]; byline: Byline | null; bylines_on: boolean; can: Can }
+/** first_picture: the picture "auto" shares (the post's first own, ready picture), as its path here; null: it shares the card. */
+export interface PostDetail {
+  post: PostSummary; body_md: string; html: string; revisions: Revision[]; byline: Byline | null; bylines_on: boolean; can: Can;
+  first_picture: { path: string; alt: string } | null;
+}
 
 export type Role = 'owner' | 'editor' | 'writer';
 /**
@@ -103,9 +111,11 @@ export interface Request {
   why_not: string | null;
   proposal: {
     title: string | null; excerpt: string | null; body_md: string | null; html: string | null; at: string | null;
+    /** An edit's shared-picture choice (docs/specs/social.md); null on a schedule. */
+    share_image?: ShareImage | null;
     terms: TermRef[] | null; suggested: { kind: TermKind; name: string }[] | null;
   } | null;
-  current: { title: string; excerpt: string; body_md: string; terms: TermRef[] } | null;
+  current: { title: string; excerpt: string; body_md: string; share_image?: ShareImage; terms: TermRef[] } | null;
   checks?: Check;
 }
 
@@ -235,7 +245,15 @@ export interface Composed { text: string; length: number; max: number; unit: str
 export interface AnnounceScreen {
   available: boolean; reason: string | null; delay_minutes: number; networks: Network[]; accounts: SocialAccount[];
   attention: { id: string; post: string; post_title: string | null; account: string; account_label: string | null;
-    state: AnnouncementState; why_waiting: string | null; error: string | null; updated_at: string }[];
+    state: AnnouncementState; why_waiting: string | null; error: string | null; updated_at: string;
+    /** The owner marked it read in the Inbox and it hasn't changed since (docs/specs/announce.md § In the Inbox). */
+    read: boolean;
+    /** Its post is live: Patreon's It's there needs that. */
+    post_live: boolean;
+    /** The post's revision now: a mark sends it back with updated_at, so one that changed since stays unread. */
+    post_revision: string }[];
+  /** How many of them aren't read, every one (the list stops at 50): the Inbox's count. */
+  unread: number;
   /** Scheduled posts whose announcements would wait for the owner when they go live, unless approved now. */
   ahead: { post: string; post_title: string; publish_at: string; accounts: number }[];
 }
@@ -352,8 +370,10 @@ export const api = {
   setRole: (blog: string, account: string, role: 'editor' | 'writer') => call<unknown>('PATCH', `/api/blogs/${blog}/people/${account}`, { role }),
   removePerson: (blog: string, account: string) => call<unknown>('DELETE', `/api/blogs/${blog}/people/${account}`),
   foldIntoMe: (blog: string, account: string) => call<unknown>('POST', `/api/blogs/${blog}/people/${account}/fold`),
-  editPost: (id: string, body: { base_revision: string; title?: string; excerpt?: string; body_md?: string; categories?: string[]; tags?: string[] }) =>
+  editPost: (id: string, body: { base_revision: string; title?: string; excerpt?: string; body_md?: string; categories?: string[]; tags?: string[]; share_image?: ShareImage }) =>
     call<unknown>('PATCH', `/api/posts/${id}`, body),
+  /** The post's link card as a PNG download (private, never cached); the revision in the query only tells the browser it changed. */
+  cardUrl: (id: string, revision: string) => `/api/posts/${id}/card?r=${encodeURIComponent(revision)}`,
   categories: (blog: string) => call<{ categories: CategoryInfo[] }>('GET', `/api/blogs/${blog}/terms`).then((r) => r.categories),
   createCategory: (blog: string, name: string, description?: string) =>
     call<{ category: CategoryInfo }>('POST', `/api/blogs/${blog}/categories`, { name, description }),
@@ -381,6 +401,10 @@ export const api = {
   history: (blog: string, before?: number) =>
     call<{ events: HistoryEvent[] }>('GET', `/api/blogs/${blog}/history${before ? `?before=${before}` : ''}`).then((r) => r.events),
   announce: (blog: string) => call<AnnounceScreen>('GET', `/api/blogs/${blog}/announce`),
+  /** Marks the Inbox's announcements read on the server, each as it was shown: one that changed since stays unread. */
+  markAnnouncementsRead: (blog: string, shown: { id: string; updated_at: string; post_revision: string }[]) =>
+    call<{ marked: number; unread: number }>('POST', `/api/blogs/${blog}/announce/read`,
+      { seen: shown.map((w) => ({ id: w.id, updated_at: w.updated_at, post_revision: w.post_revision })) }),
   setAnnounceDelay: (blog: string, minutes: number) => call<unknown>('PUT', `/api/blogs/${blog}/announce`, { delay_minutes: minutes }),
   addSocialAccount: (blog: string, a: NewSocialAccount) => call<{ account: SocialAccount }>('POST', `/api/blogs/${blog}/social-accounts`, a),
   changeSocialAccount: (blog: string, id: string, change: { label?: string; auto?: boolean; enabled?: boolean; section_ids?: string[] }) =>

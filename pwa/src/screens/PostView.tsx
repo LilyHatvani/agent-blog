@@ -6,6 +6,7 @@ import { Confirm, Notice, Preview, StatusPill, useAction } from '../components/u
 import { Editor } from '../components/Editor';
 import { Announcements } from '../components/Announcements';
 import { SectionPicker } from '../components/SectionPicker';
+import { LinkPreview } from '../components/LinkPreview';
 
 /** One post: its preview as readers see it, what can be done to it now, and its history with restore. */
 export function PostView({ id, blog }: { id: string; blog: string }) {
@@ -52,6 +53,7 @@ export function PostView({ id, blog }: { id: string; blog: string }) {
           : <>Bylines are off: readers see no names. <a href="#/account">Account</a></>}</p>
       )}
       {post.status !== 'trash' && <SectionPicker blog={blog} detail={detail} onSaved={refresh} />}
+      {post.status !== 'trash' && <LinkPreview detail={detail} onSaved={refresh} />}
       {post.terms.length > 0 && (
         <div class="terms-row" aria-label="Categories and tags">
           {post.terms.map((t) => <span class={`term-chip ${t.kind}`}>{t.kind === 'tag' ? '#' : ''}{t.name}</span>)}

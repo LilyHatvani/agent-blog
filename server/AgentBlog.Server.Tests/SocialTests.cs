@@ -144,6 +144,135 @@ public sealed class SocialTests
         Assert.Equal(HttpStatusCode.NotFound, (await s.M.ReaderGetAsync("/cards/posts/nope.png")).StatusCode);
     }
 
+    // ------------------------------------------------------------------- the post's choice: its picture or its card
+
+    private async Task<JsonResult> SetShareAsync(Social s, JsonNode post, string choice)
+    {
+        var current = (await s.W.Owner.GetJsonAsync($"/api/posts/{post["id"]}")).Json!["post"]!;
+        return await s.W.Owner.SendAsync(HttpMethod.Patch, $"/api/posts/{post["id"]}", csrf: true,
+            body: new { base_revision = current["revision"]!.GetValue<string>(), share_image = choice });
+    }
+
+    [Fact]
+    public async Task A_post_set_to_its_card_shares_the_card_even_with_a_picture_and_auto_shares_the_picture_again()
+    {
+        await using var s = await Social.StartAsync();
+        var picture = await s.M.UploadAsync(MediaHost.Png);
+        var post = await s.LiveAsync("Harbour notes", $"Words.\n\n![A harbour at dawn]({picture["path"]})");
+        var detail = (await s.W.Owner.GetJsonAsync($"/api/posts/{post["id"]}")).Json!;
+        Assert.Equal("auto", detail["post"]!["share_image"]!.GetValue<string>());
+        Assert.Equal(picture["path"]!.GetValue<string>(), detail["first_picture"]!["path"]!.GetValue<string>());
+
+        var set = await SetShareAsync(s, post, "card");
+        Assert.Equal(HttpStatusCode.OK, set.Status);
+        Assert.Equal("card", set.Json!["post"]!["share_image"]!.GetValue<string>());
+        var html = await s.PageAsync($"/posts/{post["slug"]}");
+        var card = Meta(html, "og:image")!;
+        Assert.StartsWith($"https://blog.test/cards/posts/{post["slug"]}.png?v=", card);
+        Assert.Equal(card, Meta(html, "twitter:image"));
+        Assert.Equal("1200", Meta(html, "og:image:width"));
+        Assert.Equal(card, JsonLd(html)["image"]![0]!.GetValue<string>());
+        // An announcement's card reads the same choice (Social.PostImageAsync takes it from the post's facts).
+        var facts = await s.W.Host.App.Factory.Services.GetRequiredService<AgentBlog.Announce.Announcer>()
+            .PostAsync(Guid.Parse(s.M.BlogId), Guid.Parse(post["id"]!.GetValue<string>()), default);
+        Assert.Equal("card", facts!.ShareImage);
+
+        // The choice is a revision: a changed title is a new card address, and the choice carries over.
+        var current = (await s.W.Owner.GetJsonAsync($"/api/posts/{post["id"]}")).Json!["post"]!;
+        await s.W.Owner.SendAsync(HttpMethod.Patch, $"/api/posts/{post["id"]}", csrf: true,
+            body: new { base_revision = current["revision"]!.GetValue<string>(), title = "Harbour notes, revised" });
+        var renamed = Meta(await s.PageAsync($"/posts/{post["slug"]}"), "og:image")!;
+        Assert.StartsWith("https://blog.test/cards/", renamed);
+        Assert.NotEqual(card, renamed);
+
+        Assert.Equal(HttpStatusCode.OK, (await SetShareAsync(s, post, "auto")).Status);
+        Assert.Equal($"https://blog.test{picture["path"]}", Meta(await s.PageAsync($"/posts/{post["slug"]}"), "og:image"));
+
+        // Only the two choices.
+        var bad = await SetShareAsync(s, post, "banner");
+        Assert.Equal(HttpStatusCode.BadRequest, bad.Status);
+
+        // An agent chooses it the same way (edit_post share_image; a draft runs at once at Propose), and reads it back.
+        var draft = (await s.M.OkAsync("create_draft", new { title = "Agent's draft", body_md = "x" }))["post"]!;
+        var edited = await s.M.OkAsync("edit_post", new { post = draft["id"]!.GetValue<string>(), base_revision = draft["revision"]!.GetValue<string>(), share_image = "card" });
+        Assert.Equal("card", edited["post"]!["share_image"]!.GetValue<string>());
+        Assert.True((await s.M.ToolAsync("edit_post", new { post = draft["id"]!.GetValue<string>(), base_revision = edited["post"]!["revision"]!.GetValue<string>(), share_image = "poster" })).Refused);
+    }
+
+    [Fact]
+    public async Task An_agents_approved_edit_and_a_restored_revision_keep_the_choice_they_carry()
+    {
+        await using var s = await Social.StartAsync();
+        var picture = await s.M.UploadAsync(MediaHost.Png);
+        var post = await s.LiveAsync("Kept choice", $"![A harbour]({picture["path"]})");
+        Assert.Equal(HttpStatusCode.OK, (await SetShareAsync(s, post, "card")).Status);
+
+        // The agent (Propose) edits the live post's body: a request; approving it writes the agent's revision, and the
+        // owner's choice stays on it (an approval rebuilds the content from the request).
+        var read = await s.M.OkAsync("read_post", new { post = post["id"]!.GetValue<string>() });
+        var asked = await s.M.OkAsync("edit_post", new
+        {
+            post = post["id"]!.GetValue<string>(), base_revision = read["revision"]!.GetValue<string>(),
+            body_md = $"New words.\n\n![A harbour]({picture["path"]})",
+        });
+        Assert.Equal("waiting_for_owner", asked["status"]!.GetValue<string>());
+        Assert.Equal(HttpStatusCode.OK, (await s.W.OwnerPostAsync($"/api/requests/{asked["request"]!["id"]}/approve")).Status);
+        var after = (await s.W.Owner.GetJsonAsync($"/api/posts/{post["id"]}")).Json!;
+        Assert.Contains("New words.", after["body_md"]!.GetValue<string>());
+        Assert.Equal("card", after["post"]!["share_image"]!.GetValue<string>());
+        Assert.StartsWith("https://blog.test/cards/", Meta(await s.PageAsync($"/posts/{post["slug"]}"), "og:image"));
+
+        // An agent below Publish asking to change the live post's choice: a request that says so, applied on approval.
+        Assert.Equal(HttpStatusCode.OK, (await SetShareAsync(s, post, "auto")).Status);
+        read = await s.M.OkAsync("read_post", new { post = post["id"]!.GetValue<string>() });
+        var change = await s.M.OkAsync("edit_post", new { post = post["id"]!.GetValue<string>(), base_revision = read["revision"]!.GetValue<string>(), share_image = "card" });
+        Assert.Equal("waiting_for_owner", change["status"]!.GetValue<string>());
+        var request = (await s.W.Owner.GetJsonAsync("/api/requests")).Json!["requests"]!.AsArray()
+            .Single(q => q!["id"]!.GetValue<string>() == change["request"]!["id"]!.GetValue<string>())!;
+        Assert.Equal("card", request["proposal"]!["share_image"]!.GetValue<string>());
+        Assert.Equal("auto", request["current"]!["share_image"]!.GetValue<string>());
+        Assert.Equal($"https://blog.test{picture["path"]}", Meta(await s.PageAsync($"/posts/{post["slug"]}"), "og:image"));
+        Assert.Equal(HttpStatusCode.OK, (await s.W.OwnerPostAsync($"/api/requests/{change["request"]!["id"]}/approve")).Status);
+        Assert.StartsWith("https://blog.test/cards/", Meta(await s.PageAsync($"/posts/{post["slug"]}"), "og:image"));
+        after = (await s.W.Owner.GetJsonAsync($"/api/posts/{post["id"]}")).Json!;
+
+        // Putting back the first revision (auto) puts back its choice too: one click undoes it.
+        var first = after["revisions"]!.AsArray().Single(r => r!["number"]!.GetValue<int>() == 1)!;
+        Assert.Equal(HttpStatusCode.OK, (await s.W.OwnerPostAsync($"/api/posts/{post["id"]}/revisions/{first["id"]}/restore")).Status);
+        Assert.Equal($"https://blog.test{picture["path"]}", Meta(await s.PageAsync($"/posts/{post["slug"]}"), "og:image"));
+    }
+
+    [Fact]
+    public async Task The_apps_card_download_is_private_works_for_a_draft_and_matches_the_public_card_once_live()
+    {
+        await using var s = await Social.StartAsync();
+        var draft = (await s.M.OkAsync("create_draft", new { title = "Not out yet", body_md = "x" }))["post"]!;
+
+        // Signed out: refused; an id that isn't a post here: not found.
+        Assert.Equal(HttpStatusCode.Unauthorized, (await s.W.Host.Browser().Http.GetAsync($"/api/posts/{draft["id"]}/card")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await s.W.Owner.Http.GetAsync($"/api/posts/{Guid.NewGuid()}/card")).StatusCode);
+
+        // The blog's people get the draft's card as a private, uncached download named after the post.
+        var r = await s.W.Owner.Http.GetAsync($"/api/posts/{draft["id"]}/card");
+        Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+        Assert.Equal("image/png", r.Content.Headers.ContentType!.MediaType);
+        Assert.Equal("attachment", r.Content.Headers.ContentDisposition!.DispositionType);
+        Assert.Equal($"{draft["slug"]}.png", r.Content.Headers.ContentDisposition.FileName?.Trim('"'));
+        Assert.True(r.Headers.CacheControl!.Private);
+        Assert.True(r.Headers.CacheControl.NoStore);
+        Assert.Null(r.Headers.ETag);
+        using (var bitmap = SKBitmap.Decode(await r.Content.ReadAsByteArrayAsync()))
+            Assert.Equal((1200, 630), (bitmap.Width, bitmap.Height));
+        // The draft still has no public card.
+        Assert.Equal(HttpStatusCode.NotFound, (await s.M.ReaderGetAsync($"/cards/posts/{draft["slug"]}.png")).StatusCode);
+
+        // Live, the download is the public card, byte for byte.
+        var live = await s.LiveAsync("Out now", "Words.");
+        var download = await (await s.W.Owner.Http.GetAsync($"/api/posts/{live["id"]}/card")).Content.ReadAsByteArrayAsync();
+        var shared = await (await s.M.ReaderGetAsync(Path(Meta(await s.PageAsync($"/posts/{live["slug"]}"), "og:image")!))).Content.ReadAsByteArrayAsync();
+        Assert.Equal(shared, download);
+    }
+
     [Fact]
     public async Task Each_theme_draws_its_own_card_and_any_alphabet_fits()
     {

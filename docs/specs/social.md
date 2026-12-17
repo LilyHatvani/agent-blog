@@ -22,7 +22,24 @@ description, and the picture is the post's own or a `/cards` image. A section pa
   blog's own theme (never a reader's preview): the blog's name, the title as large as it fits (wrapped, then cut with an
   ellipsis), the date and the address. The front page and term pages use `/cards/blog.png` (the blog's title and
   description).
-- **Only what readers can see**: a card exists for live posts only; a draft or a missing post is 404.
+- **The post's choice** (`share_image`, a revision field): `auto` (the default: its first own picture, else its card,
+  as above) or `card` (always its card, even when the post has pictures). It is stored as a choice, not a copy of the
+  picture, so the card follows the title and date. It drives everything that shows the shared picture: the page's
+  `og:image` and Twitter image, the JSON-LD `image`, and the link card an announcement sends. No list (the front page,
+  a section, an author page, the feeds) shows a post's picture today, so there is nothing else for it to drive. Changing
+  it is an edit like any other (the app's PATCH, an agent's `edit_post` `share_image`): a new revision, under the
+  same levels, `base_revision` and approval rules ([posts.md](posts.md)). An export carries it; an export from before
+  the choice existed imports as `auto`.
+- **Only what readers can see**: a public card (`/cards/…`) exists for live posts only; a draft or a missing post is 404.
+- **The card in the app**: `GET /api/posts/{id}/card` gives the people on the blog the post's card as a PNG download
+  (`Content-Disposition: attachment; filename="{slug}.png"`), for any state, a draft included: the card the post would
+  share, drawn with the saved revision's title in the blog's theme, dated the day it went live, else today (a draft has
+  no date of its own yet; it gets one when it goes live, as an announcement's card does). It answers
+  `Cache-Control: private, no-store`, needs a session like the rest of `/api` (401 without one), and is 404 for anyone
+  not on the post's blog, so a draft's card never reaches anyone who can't read the draft. The path has no file
+  extension, so no cache keyed on `.png` holds it. The server's render cache is keyed on the whole SHA-256 of what is
+  drawn, not the address's 12-character fingerprint, so a member's draft text can't be made to answer for a live
+  post's public card. The app's post page shows it beside the choice, with **Download**.
 - **The fingerprint** covers everything drawn, so a changed title is a new address and every platform that cached the
   old picture fetches the new one. It starts with a drawing revision (`v2` since Midnight got its own card), raised when
   a theme's card is drawn differently, so every card address changes once. Cards answer with an ETag (304 on a match) and a day's cache.
@@ -62,6 +79,8 @@ description, and the picture is the post's own or a `/cards` image. A section pa
 ## Acceptance criteria
 
 **Use cases:**
+- [ ] As a writer, I choose "Use the generated card" on a post's page, see the card it will share, and download it as a
+      PNG, from a draft before it goes live too (driven in the app at desktop and phone width).
 - [ ] As a writer, I paste a post's link into Discord, Bluesky or Slack and it shows the post's picture (or its card)
       and title (on the live blog).
 - [x] As an owner, I can stop telling search engines from Account (driven 2026-11-22).
@@ -69,6 +88,8 @@ description, and the picture is the post's own or a `/cards` image. A section pa
 **Behaviour (tests, `SocialTests`, 2026-11-22):**
 - [x] A post with its own picture shares it with its description; one without shares its card with size; a trashed picture falls back to the card; the canonical link is the post's.
 - [x] A card is a 1200 × 630 PNG with an ETag that answers 304; another title is another address; drafts and missing posts have none.
+- [ ] A post set to `card` shares its card (page head, JSON-LD and an announcement's card) even with a picture of its own; back to `auto` shares the picture again; a changed title changes the card address (`SocialTests`).
+- [ ] `/api/posts/{id}/card` refuses a signed-out request (401) and someone not on the blog (404), serves a draft's card to its blog's people as a private, uncached download, and a live post's download is byte-identical to its public card; the draft still has no public card (404).
 - [ ] All five themes draw different cards (Midnight its own, not Paper's); Czech, Greek, Cyrillic and a 300-letter word all render.
 - [x] JSON-LD is a BlogPosting matching the page; a title with `</script>` can't break out; the front page is a Blog with its card.
 - [x] Both feeds name the hub; without one, neither does.
