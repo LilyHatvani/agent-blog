@@ -2,6 +2,12 @@
 
   <PropertyGroup>
     <RootNamespace>AgentBlog</RootNamespace>
+    <!-- Workstation GC. The web SDK's default is Server GC, which sizes itself to the machine: one heap and one GC
+         thread per core the container may use (24 on a Railway service), and it keeps what it took while the host has
+         memory to spare. A blog's heap is small, so that is memory held for nothing: measured 2026-12-18 on a blog
+         serving about 15 requests an hour, 160 MiB after start growing to 370 MiB within a day. A host that wants
+         Server GC back sets DOTNET_gcServer=1. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
   </PropertyGroup>
 
   <ItemGroup>
